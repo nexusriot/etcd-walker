@@ -5,8 +5,9 @@ package does, how they cooperate at runtime, and the rationale behind the
 main design choices. It is aimed at contributors and at users who want to
 understand the tool deeply enough to extend it.
 
-For end-user documentation (features, configuration, hotkeys) see
-[README.md](README.md).
+For end-user documentation see [README.md](../README.md) (quick start) and
+[CONFIGURE.md](CONFIGURE.md) (configuration, flags, hotkeys and feature
+reference).
 
 ---
 
@@ -102,7 +103,7 @@ etcd-walker/
 │
 ├── test/e2e/                tmux-driven end-to-end suite + docker compose (§15.3)
 ├── .github/workflows/ci.yml  gofmt/vet/staticcheck/test/-race, cross-build, etcd, e2e
-├── resources/               README screenshots (captured from the real binary)
+├── resources/               README / docs screenshots (captured from the real binary)
 ├── tools/screenshots/       regenerates them: drive the TUI in tmux, render ANSI → PNG
 ├── examples/                import-sample.json for the JSON import feature
 ├── DEBIAN/                  Debian packaging metadata
@@ -113,9 +114,11 @@ etcd-walker/
 ├── dist/                    Makefile binary build output (git-ignored)
 ├── go.mod / go.sum
 ├── LICENSE
-├── README.md
-├── ROADMAP.md               prioritized feature backlog
-└── DESIGN.md                this document
+├── README.md                quick start
+└── docs/
+    ├── CONFIGURE.md         configuration, flags, hotkeys, feature reference
+    ├── DESIGN.md            this document
+    └── ROADMAP.md           prioritized feature backlog
 ```
 
 The codebase is intentionally small and flat — mostly one production file
@@ -132,7 +135,7 @@ end-to-end in a single sitting.
 
 ## 3. Runtime startup flow
 
-The boot sequence ([cmd/etcd-walker/main.go](cmd/etcd-walker/main.go)) is:
+The boot sequence ([cmd/etcd-walker/main.go](../cmd/etcd-walker/main.go)) is:
 
 1. `registerFlags(flag.CommandLine)` declares every flag and returns them
    bundled as a `cliFlags`. The typed wrappers (`stringFlag`, `boolFlag`)
@@ -165,7 +168,7 @@ lands a value in the wrong field and nothing complains (§10a).
 
 ## 4. Package: `pkg/config`
 
-[pkg/config/config.go](pkg/config/config.go) defines:
+[pkg/config/config.go](../pkg/config/config.go) defines:
 
 * `DefaultPath = "/etc/etcd-walker/config.json"` — the system-wide
   location.
@@ -406,7 +409,7 @@ surfaces as-is.
 
 ## 6. Package: `pkg/view`
 
-[pkg/view/view.go](pkg/view/view.go) is a thin wrapper around
+[pkg/view/view.go](../pkg/view/view.go) is a thin wrapper around
 [`rivo/tview`](https://github.com/rivo/tview). It owns:
 
 * `App` — the `tview.Application`.
@@ -462,7 +465,7 @@ Key design decisions:
 
 ## 7. Package: `pkg/controller`
 
-[pkg/controller/controller.go](pkg/controller/controller.go) is the
+[pkg/controller/controller.go](../pkg/controller/controller.go) is the
 biggest file in the project — it is where the application's behaviour
 lives.
 
@@ -672,7 +675,7 @@ fresh by re-reading the key on focus (§7.3).
 
 `Ctrl+V` on a key (directories are refused — they are synthetic and have no
 revisions) opens the history flow, implemented in
-[pkg/controller/history.go](pkg/controller/history.go) as a chain of
+[pkg/controller/history.go](../pkg/controller/history.go) as a chain of
 screens that all share the `"modal"` page name and follow the
 remove-before-add rule (§6):
 
@@ -710,7 +713,7 @@ remove-before-add rule (§6):
 
 ## 8. Package: `pkg/util/clip`
 
-[pkg/util/clip/clip.go](pkg/util/clip/clip.go) provides one function:
+[pkg/util/clip/clip.go](../pkg/util/clip/clip.go) provides one function:
 `Copy(text string) error`. The implementation tries, in order:
 
 1. `github.com/atotto/clipboard` — works on desktops with `xclip`,
@@ -758,8 +761,8 @@ trace without disturbing the interface.
 
 ### 9.3 Versioning
 
-The user-facing version (currently **0.11.0**) lives in exactly one place
-since F-3: `var Version` in [pkg/version/version.go](pkg/version/version.go).
+The user-facing version (currently **0.11.1**) lives in exactly one place
+since F-3: `var Version` in [pkg/version/version.go](../pkg/version/version.go).
 
 * The header and `etcd-walker -version` read it. `-version` prints version,
   commit, Go toolchain and platform and exits before any config is read or
@@ -797,7 +800,7 @@ matrix; the shell scripts remain as thin legacy helpers.
 * `make rpms` — `.rpm`s for `x86_64`, `i686`, `aarch64` and `armv7hl` under
   `build/`. `build_rpm` cross-compiles the static binary, then runs
   `rpmbuild -bb --target <arch>` on the binary-only
-  [packaging/rpm/etcd-walker.spec](packaging/rpm/etcd-walker.spec) with its
+  [packaging/rpm/etcd-walker.spec](../packaging/rpm/etcd-walker.spec) with its
   own `_topdir` per arch (so `make -j` is safe). The spec turns off debuginfo
   and the `brp-*` post-install scripts, which would run the host's
   arch-specific `strip` over a foreign binary. RPM forbids `-` in Version, so
@@ -805,7 +808,7 @@ matrix; the shell scripts remain as thin legacy helpers.
   `0.12.0`.
 * `make freebsd-pkgs` — pkg(8) packages for FreeBSD `amd64` and `arm64`.
   `pkg create` only exists on FreeBSD, so
-  [packaging/freebsd/mkpkg.py](packaging/freebsd/mkpkg.py) writes the format
+  [packaging/freebsd/mkpkg.py](../packaging/freebsd/mkpkg.py) writes the format
   directly: an xz-compressed tar whose first members are `+COMPACT_MANIFEST`
   and `+MANIFEST` (JSON), then the payload under absolute `/usr/local/…`
   paths, owned `root:wheel`, each file's hash recorded as `1$<sha256>`. The
@@ -821,12 +824,30 @@ matrix; the shell scripts remain as thin legacy helpers.
 * `make test | test-race | vet | fmt | tidy | run | clean` — the usual
   developer shortcuts.
 
+Packaging prerequisites besides Go (the version in `go.mod`): `dpkg-deb`
+for debs, `rpmbuild` for rpms and `python3` for FreeBSD packages — on
+Debian/Ubuntu `sudo apt-get install dpkg rpm python3`. Outputs:
+
+| Artifact | Path | Install |
+|----------|------|---------|
+| deb | `build/etcd-walker_<version>_<arch>.deb` | `sudo apt install ./etcd-walker_…deb` |
+| rpm | `build/etcd-walker-<version>-1.<arch>.rpm` | `sudo dnf install ./etcd-walker-…rpm` |
+| FreeBSD pkg | `build/etcd-walker-<version>-freebsd-<arch>.pkg` | `pkg add ./etcd-walker-…pkg` |
+| release | `dist/` + `dist/SHA256SUMS` | `sha256sum -c --ignore-missing SHA256SUMS` |
+
+`make checksums` regenerates `SHA256SUMS` from whatever has been built so
+far. A pre-release `VERSION` such as `0.12.0-rc1` becomes `0.12.0~rc1` in the
+RPM and `0.12.0.rc1` in the FreeBSD package, since neither format allows `-`
+in a version.
+
 Equivalent raw commands, if you prefer not to use the Makefile:
 
 * `go build ./cmd/etcd-walker` — normal dynamic build.
 * `go build -ldflags "-linkmode external -extldflags -static" …` —
   static binary suitable for distroless / scratch containers.
-* `GOOS=linux GOARCH=386 go build …` — 32-bit build.
+* `GOOS=linux GOARCH=386 go build …` — 32-bit build;
+  `GOOS=freebsd GOARCH=amd64 go build …` for FreeBSD. Check a static build
+  with `ldd etcd-walker` ("not a dynamic executable").
 * `./build-deb.sh [amd64|arm64]` — legacy `.deb` helper. It builds the
   binary statically when the host arch matches (`-linkmode external
   -extldflags -static`) and with `CGO_ENABLED=0 -ldflags "-s -w"` for
@@ -846,6 +867,15 @@ Four layers, all runnable from the Makefile:
 | Coverage | `make cover` | Prints the total; `coverage.out` is git-ignored. |
 | Integration | `make test-integration` | The `integration`-tagged suites in `pkg/model` and `pkg/controller`, against a **real etcd**. |
 | End-to-end | `make e2e` | Hermetic: the real binary in tmux against its own dockerised v3, v2, auth and TLS clusters (§15.3). |
+
+```bash
+make test-integration                     # real etcd, default 127.0.0.1:2379
+ETCD_WALKER_TEST_ENDPOINT=10.0.0.5:2379 \
+ETCD_WALKER_TEST_V2_ENDPOINT=10.0.0.5:2479 make test-integration
+make e2e                                  # needs docker compose, tmux, python3, openssl
+make e2e E2E="cas live"                   # only scenarios whose name matches
+sudo EW_FAULTS=1 test/e2e/run.sh          # plus the tc-netem fault scenarios (root)
+```
 
 **The fakes.** `pkg/model` drives the v3 backend through an in-memory
 `clientv3.KV` that models revision history, compaction and per-key leases,
@@ -876,10 +906,10 @@ no fake proved. The suite writes everything under a per-test
 `ETCD_WALKER_TEST_ENDPOINT` / `_USER` / `_PASSWORD` from the environment, plus
 `ETCD_WALKER_TEST_V2_ENDPOINT` for the v2 live/CAS cases (skipped when unset).
 
-**CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs four jobs
+**CI** ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) runs four jobs
 on push and PR: `build` (gofmt check, vet with and without the `integration`
 tag, **staticcheck**, build, test, `-race`, coverage artifact), `cross-build` (linux/amd64, linux/arm64, freebsd/amd64 — the
-targets the README advertises), `etcd-integration` (the tagged suite
+targets the docs advertise), `etcd-integration` (the tagged suite
 against an `etcd:v3.5.15` service container, plus `etcd:v3.3.27` with the v2
 API on port 2479 for `ETCD_WALKER_TEST_V2_ENDPOINT`), and `e2e` (installs
 tmux and runs `make e2e`, §15.3). Every job takes its Go version
@@ -895,7 +925,7 @@ Some natural places to extend:
   `model.backend` interface and add a switch arm in `model.NewModel`.
   Nothing in `controller` or `view` needs to change.
 * **A new hotkey / dialog**: add a constructor in
-  [pkg/view/view.go](pkg/view/view.go) and a handler method on
+  [pkg/view/view.go](../pkg/view/view.go) and a handler method on
   `Controller`, then wire it in `setInput()`. If the handler *changes*
   anything, route the mutation through `c.guarded(guard{…})` rather than
   calling the model directly, and add the key to `mutatingKeys` so a
@@ -995,7 +1025,7 @@ roadmap N-1 (CAS-safe writes via `Txn`/`ModRevision`) is the real fix.
 | Id  | Limitation |
 |-----|-----------|
 | L-1 | v3 `ls`/`search`/`export` fetch the full key range in one `Range` (no `WithLimit`+`WithFromKey` pagination). `ls` is keys-only which keeps browsing light, but find/export over millions of keys is slow and memory-hungry. |
-| L-2 | The v2 backend always dials plain `http://`; the TLS options are v3-only (documented in README). |
+| L-2 | The v2 backend always dials plain `http://`; the TLS options are v3-only (documented in CONFIGURE.md). |
 | L-3 | v3 keys containing `//` or a trailing `/` are listed at their normalized path; `Get`/`Set` then target the normalized name, so such keys cannot be opened. |
 | L-4 | The `replace google.golang.org/grpc => v1.29.1` pin (needed by the legacy `github.com/coreos/etcd` v2 client, which also drags in the archived `dgrijalva/jwt-go`) holds the whole binary on a June-2020 gRPC. Dropping v2 support is the only clean way out (roadmap F-13). |
 | L-5 | Renames/copies are client-side copy-then-delete loops, not transactions — a failure mid-way leaves a partial target (and, for rename, the intact source). v3 could batch per-key `Txn`s but a whole-tree atomic move doesn't fit in one txn anyway. |
@@ -1003,6 +1033,9 @@ roadmap N-1 (CAS-safe writes via `Txn`/`ModRevision`) is the real fix.
 | L-7 | OSC52 clipboard fallback refuses payloads > 10 kB (`ErrTooLarge`) rather than truncating. |
 | ~~L-8~~ | ~~No live refresh~~ — lifted by F-1 (§15.1); live mode is opt-in. |
 | L-9 | Only the value editor and revision restore are compare-and-swap (N-1, §15.2). `setTTL` re-reads immediately before writing (B-7) but is still last-write-wins, as are the copy-then-delete loops of L-5. |
+| L-10 | Live refresh is opt-in (`Ctrl+L` / `-live`); without it a listing changes only after an in-app action. The watch covers the directory's whole subtree, so a change deep below a busy prefix still costs a (coalesced, ≤ 1 per 500 ms) re-list of the level on screen. |
+| L-11 | Time travel (`Ctrl+G`) needs v3 and reaches only back to the compaction point. The v2 store keeps no past revisions, so `Ctrl+G` refuses there rather than presenting current data as history. |
+| L-12 | Undo snapshots cover recursive *directory* deletes only (a single key is recoverable from its own revision history on v3). They are written unencrypted, exactly like an export, and are never pruned automatically — `Ctrl+U` deletes them. |
 
 ---
 
@@ -1275,8 +1308,8 @@ run surfaced this: no unit test that calls handlers directly can.
 ### 15.1 Live refresh (F-1)
 
 `Ctrl+L` / `-live` / `"live": true`. Implemented in
-[pkg/controller/live.go](pkg/controller/live.go) and
-[pkg/model/watch.go](pkg/model/watch.go).
+[pkg/controller/live.go](../pkg/controller/live.go) and
+[pkg/model/watch.go](../pkg/model/watch.go).
 
 **Model.** `Model.Watch(ctx, dir)` returns a channel of `WatchEvent`s that is
 closed when `ctx` ends. An event carries no payload — just "something under
@@ -1362,12 +1395,12 @@ writing, so an old value cannot silently revert someone else's change.
 
 ### 15.3 End-to-end suite
 
-[test/e2e/e2e.py](test/e2e/e2e.py) runs the real binary inside tmux, changes
+[test/e2e/e2e.py](../test/e2e/e2e.py) runs the real binary inside tmux, changes
 etcd behind the UI's back and asserts on the captured screen. `make e2e` runs
-it **hermetically** through [test/e2e/run.sh](test/e2e/run.sh):
+it **hermetically** through [test/e2e/run.sh](../test/e2e/run.sh):
 
 * its own compose project (`ew-e2e-<pid>`) from
-  [test/e2e/docker-compose.yml](test/e2e/docker-compose.yml) on four free
+  [test/e2e/docker-compose.yml](../test/e2e/docker-compose.yml) on four free
   loopback ports — etcd 3.5 (v3), etcd 3.3 (v2 API), an auth-enabled 3.5 with a
   5 s token TTL, and a 3.5 serving HTTPS with client-certificate auth;
 * a throwaway CA, server and client certificates, plus a second CA nobody

@@ -11,11 +11,13 @@
 /dist/
 /build/
 
-# Go build, test & profiling artifacts.
+# Go build, test & profiling artifacts. *.out covers coverage.out from
+# `make cover` / CI; coverage.html is what `go tool cover -html` writes.
 *.exe
 *.test
 *.out
 *.prof
+coverage.html
 
 # Runtime logs (e.g. etcd-walker.log).
 *.log
@@ -33,11 +35,6 @@ Thumbs.db
 .serena/
 .claude/settings.local.json
 
-# coverage output from `make cover` / CI, and the HTML report
-# `go tool cover -html=coverage.out -o coverage.html` writes next to it.
-coverage.out
-coverage.html
-
 # Local Go tooling state: a `go.work` used to point the module at a checkout
 # elsewhere, and `go mod vendor` output. Neither belongs to the project.
 go.work
@@ -46,13 +43,14 @@ go.work.sum
 
 # End-to-end suite (test/e2e). run.sh keeps its certificates, state dir and
 # logs in a mktemp dir it removes; these cover running e2e.py directly: the
-# binary `make e2e-bin` builds, per-scenario stderr captures, the default
-# certificate and undo-snapshot dirs, and Python's bytecode cache.
+# binary `make e2e-bin` builds and the default certificate and state dirs
+# (per-scenario *.stderr captures and undo snapshots live under state/).
 /test/e2e/etcd-walker
-/test/e2e/*.stderr
 /test/e2e/certs/
 /test/e2e/state/
-/test/e2e/__pycache__/
+
+# Python bytecode cache (test/e2e, tools/screenshots, packaging/freebsd).
+__pycache__/
 
 # README screenshot tooling (tools/screenshots): the binary copied in, the
 # raw ANSI captures, and the per-run state/stderr it leaves behind.

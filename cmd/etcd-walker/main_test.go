@@ -250,7 +250,7 @@ func TestRegisterFlagsWiresEveryField(t *testing.T) {
 	}
 }
 
-// Every flag the README documents must actually be registered.
+// Every flag docs/CONFIGURE.md documents must actually be registered.
 func TestRegisterFlagsDeclaresDocumentedFlags(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	registerFlags(fs)
@@ -270,9 +270,9 @@ func TestRegisterFlagsDeclaresDocumentedFlags(t *testing.T) {
 	}
 }
 
-// B-18: a boolean flag must accept the bare form the README uses. Without
+// B-18: a boolean flag must accept the bare form the docs use. Without
 // IsBoolFlag, `etcd-walker -read-only` fails with "flag needs an argument" —
-// and that is the exact command the README's production example gives.
+// and that is the exact command the docs' production example gives.
 func TestBoolFlagsAcceptBareForm(t *testing.T) {
 	for _, name := range []string{"read-only", "dry-run", "tls", "debug", "tls-skip-verify", "no-snapshot", "dual", "live", "version"} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)

@@ -83,7 +83,7 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: true
-      # The README advertises these targets and the Makefile ships them, so a
+      # The docs advertise these targets and the Makefile ships them, so a
       # build break on one of them should fail here rather than at release time.
       - run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build ./...
 

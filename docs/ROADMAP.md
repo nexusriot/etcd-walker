@@ -5,14 +5,16 @@ ids (`L-*`) refer to [DESIGN.md §12](DESIGN.md); feature ids (`F-*`, `N-*`)
 are referenced back from there and from §13. Nothing here is scheduled — it
 is an ordered menu.
 
-The current version is **0.11.0**: live refresh (F-1), conflict-safe saves
+The current version is **0.11.1**: build/CI improvements and the
+documentation split into README / docs/CONFIGURE.md / docs/DESIGN.md over
+0.11.0, which brought live refresh (F-1), conflict-safe saves
 (N-1) and the single-sourced version with `-version` (F-3), plus the fixes
 from the end-to-end rounds (B-19..B-26). Before it, 0.10.1 was a
 documentation-accuracy pass over the 0.10.0 feature round. 0.10.0 added time-travel browsing (F-19), undo
 snapshots for recursive deletes (N-25) and the two-pane layout (F-20),
 described in [DESIGN.md §14](DESIGN.md). 0.9.0 carried the safety work
 (F-4, F-5, N-6, N-11, N-14, N-21) and every fix from the B-1..B-18 rounds.
-Note that the last tag is 0.9.0, so 0.10.x and 0.11.0 are unreleased so far.
+Note that the last tag is 0.9.0, so 0.10.x and 0.11.x are unreleased so far.
 
 **2026-11-26** shipped F-3 (single-sourced version + `-version`), F-1 (live
 refresh) and N-1 (conflict-safe saves), described in DESIGN §9.3 and §15,

@@ -37,7 +37,7 @@ func (f *boolFlag) String() string { return strconv.FormatBool(f.value) }
 // IsBoolFlag makes the flag package accept the bare `-read-only` form, the way
 // every other Go tool spells a boolean. Without it, flag.Var treats the value
 // as requiring an argument and `-read-only` fails with "flag needs an
-// argument" — which is exactly how the README documents it. `-read-only=false`
+// argument" — which is exactly how the docs spell it. `-read-only=false`
 // keeps working, which is what makes "explicitly turn a config setting off"
 // possible.
 func (f *boolFlag) IsBoolFlag() bool { return true }
