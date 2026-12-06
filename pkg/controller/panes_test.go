@@ -7,6 +7,7 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/nexusriot/etcd-walker/pkg/model"
+	"github.com/nexusriot/etcd-walker/pkg/view"
 	"github.com/rivo/tview"
 )
 
@@ -395,5 +396,19 @@ func TestHotkeysPanelListsTheBindings(t *testing.T) {
 	// The panel is scrollable, so it must say how to scroll it.
 	if !strings.Contains(text, "scroll") {
 		t.Error("the panel does not tell the reader it scrolls")
+	}
+}
+
+// The footer shows only the everyday actions; it must still point at the full
+// list and the way out, and stay well inside a 120-column terminal.
+func TestLegendIsShortAndPointsAtHotkeys(t *testing.T) {
+	plain := strings.NewReplacer("[::b]", "", "[::-]", "", "[Del[]", "[Del]").Replace(view.Legend)
+	for _, want := range []string{"Ctrl+H", "Ctrl+Q", "Ctrl+N", "Ctrl+E", "Del", "Search", "Ctrl+J"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("the footer lost %s: %q", want, plain)
+		}
+	}
+	if n := len([]rune(plain)); n > 110 {
+		t.Errorf("the footer is %d columns wide, want at most 110: %q", n, plain)
 	}
 }

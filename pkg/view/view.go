@@ -56,8 +56,10 @@ func (v *View) SetDual(on bool) {
 	v.Main.AddItem(v.Details, 0, 2, false)
 }
 
-// Legend is the hotkey line along the bottom of the frame.
-const Legend = "[::b][↓,↑][::-] Dwn/Up  [::b][Ent/Bs][::-]Open/Up [::b][Ctrl+N][::-]New [::b][Ctrl+D][::-]Dup [::b][Del[][::-]Delete [::b][Ctrl+E][::-]Edit [::b][Ctrl+R][::-]Rename [::b][Ctrl+V][::-]Hist [::b][Ctrl+G][::-]Rev [::b][Ctrl+L][::-]Live [::b][Ctrl+B][::-]2-pane [::b][Tab[][::-]Pane [::b][F5/F6][::-]Copy/Move [::b][Ctrl+U][::-]Undo [::b][/,Ctrl+S][::-]Search [::b][Ctrl+F][::-]Find [::b][Ctrl+J][::-]Jump [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"
+// Legend is the hotkey line along the bottom of the frame. It carries only the
+// everyday actions plus the way into the full list (Ctrl+H); every other
+// binding lives in the hotkeys panel, so the line fits a normal terminal.
+const Legend = "[::b][Ent/Bs][::-]Open/Up [::b][Ctrl+N][::-]New [::b][Ctrl+E][::-]Edit [::b][Del[][::-]Delete [::b][/][::-]Search [::b][Ctrl+J][::-]Jump [::b][Ctrl+H][::-]Hotkeys [::b][Ctrl+Q][::-]Quit"
 
 // legendAlign is left, not centre: the legend is far wider than most
 // terminals, and a centred line is clipped at *both* ends — which cut off
@@ -338,6 +340,7 @@ func (v *View) NewErrorMessageQ(header string, details string) *tview.Modal {
 func (v *View) NewHotkeysModal() *tview.TextView {
 	helpText := `
 [::b]Navigation[::-]
+  ↑/↓           Move the selection
   Enter         Open dir / select
   Backspace     Up ([..])
 [::b]Actions[::-]
