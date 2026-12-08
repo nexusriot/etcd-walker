@@ -21,12 +21,20 @@ or v3 (gRPC), with authentication and TLS.
 
 ### Install
 
-Pre-built binaries and `.deb` / `.rpm` / FreeBSD packages:
-[latest release](https://github.com/nexusriot/etcd-walker/releases/latest).
+Pre-built binaries, `.deb` / `.rpm` / FreeBSD packages and a Windows
+installer: [latest release](https://github.com/nexusriot/etcd-walker/releases/latest).
 Or build from source:
 
 ```bash
 go build ./cmd/etcd-walker
+```
+
+The whole release — every binary and package plus `SHA256SUMS`, into
+`dist/` — builds in a pinned, network-less docker container; only docker is
+needed on the host:
+
+```bash
+make all
 ```
 
 ### Quick start

@@ -175,6 +175,80 @@ type Controller struct {
 	// queue runs f on the UI goroutine. App.QueueUpdateDraw in production;
 	// tests substitute a synchronous call.
 	queue func(f func())
+	// focusState coalesces details refreshes during cursor bursts (onFocus).
+	focusState
+}
+
+// focusBurstWindow is how close together two cursor moves must be to count
+// as one burst (a held arrow key repeats every ~30 ms).
+const focusBurstWindow = 120 * time.Millisecond
+
+// focusState tracks the cursor-burst coalescing of onFocus.
+type focusState struct {
+	// lastFocus is when the previous focus change finished being handled.
+	lastFocus time.Time
+	// detailsGen identifies the latest details rendering; a deferred refresh
+	// still carrying an older one has been overtaken and is dropped.
+	detailsGen int
+	// detailsTimer is the pending trailing refresh of a burst, if any.
+	detailsTimer *time.Timer
+	// detailsPending: the details show a placeholder awaiting that refresh.
+	detailsPending bool
+}
+
+// settleDetails runs a refresh a cursor burst deferred, now, if one is
+// still pending — before an action that relies on the focused node being
+// fresh.
+func (c *Controller) settleDetails() {
+	if !c.detailsPending {
+		return
+	}
+	if c.detailsTimer != nil {
+		c.detailsTimer.Stop() // if it already fired, its queued run is dropped by gen
+	}
+	c.fillDetails(currentMapKeyOf(c.view.List))
+}
+
+// onFocus is the list's changed func: the cursor landed on mapKey.
+//
+// Every move used to re-read the focused key from the server on the UI
+// thread. Holding an arrow key over 20 keys made 20 reads — 19 of them
+// discarded at once — and froze the UI for ~3 s over a 140 ms link (VPS
+// round). Now an isolated move still refreshes at once, but a move that
+// comes hard on the heels of the previous one only shows the key's path
+// (marked as refreshing, so no cached value ever passes for a live one)
+// and leaves a single read for when the cursor comes to rest.
+func (c *Controller) onFocus(mapKey string) {
+	now := time.Now()
+	val, ok := c.currentNodes[mapKey]
+	if !ok || val.node.IsDir || c.queue == nil || now.Sub(c.lastFocus) >= focusBurstWindow {
+		c.fillDetails(mapKey) // directories cost no read at all
+		c.lastFocus = time.Now()
+		return
+	}
+	c.detailsGen++
+	gen := c.detailsGen
+	c.detailsPending = true
+	c.view.Details.Clear()
+	fmt.Fprintf(c.view.Details, "[::b]Path info[::-]\n")
+	fmt.Fprintf(c.view.Details, "  [green]Type:[-] Key\n")
+	fmt.Fprintf(c.view.Details, "  [green]Full path:[-] %s\n\n", tview.Escape(val.node.Name))
+	fmt.Fprintf(c.view.Details, "[gray]refreshing…[-]\n")
+	c.lastFocus = time.Now()
+	if c.detailsTimer != nil {
+		c.detailsTimer.Stop()
+	}
+	queue, list := c.queue, c.view.List
+	c.detailsTimer = time.AfterFunc(focusBurstWindow, func() {
+		queue(func() {
+			// Overtaken (another rendering since), or the pane changed
+			// under the burst: whatever drew last is current.
+			if gen != c.detailsGen || c.quietDetails || list != c.view.List {
+				return
+			}
+			c.fillDetails(currentMapKeyOf(c.view.List))
+		})
+	})
 }
 
 type Node struct {
@@ -635,6 +709,8 @@ func (c *Controller) listTitle() string {
 }
 
 func (c *Controller) fillDetails(mapKey string) {
+	c.detailsGen++ // overtakes any deferred refresh still pending (onFocus)
+	c.detailsPending = false
 	c.view.Details.Clear()
 
 	val, ok := c.currentNodes[mapKey]
@@ -978,6 +1054,15 @@ func (c *Controller) setInput() {
 		return event
 	})
 	capture := func(event *tcell.EventKey) *tcell.EventKey {
+		// Any binding but plain cursor movement acts on the focused entry,
+		// and some (Ctrl+Y, the TTL form's prefill) read the node the
+		// details refresh keeps current: finish a refresh a cursor burst
+		// deferred before handling it.
+		switch event.Key() {
+		case tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn, tcell.KeyHome, tcell.KeyEnd:
+		default:
+			c.settleDetails()
+		}
 		// Refuse mutating bindings up front in a read-only session, so the
 		// dialog never opens rather than opening and then refusing. The guard
 		// inside each handler is still the authority — this only saves the
@@ -1160,7 +1245,7 @@ func (c *Controller) Run() error {
 			if idx != c.active || c.quietDetails {
 				return
 			}
-			c.fillDetails(strings.TrimSpace(secondary))
+			c.onFocus(strings.TrimSpace(secondary))
 		})
 	}
 	c.updateList()

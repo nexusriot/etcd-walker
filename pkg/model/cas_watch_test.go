@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -546,4 +547,112 @@ type recWatchAPI struct {
 func (f *recWatchAPI) Watcher(k string, o *clientv2.WatcherOptions) clientv2.Watcher {
 	f.onWatch(k, o)
 	return &fakeV2Watcher{results: make(chan error)}
+}
+
+// countingRevKV is revKV that also counts its reads, safely across the watch
+// goroutine and the test.
+type countingRevKV struct {
+	revKV
+	mu    sync.Mutex
+	reads int
+}
+
+func (k *countingRevKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.reads++
+	return k.revKV.Get(ctx, key, opts...)
+}
+
+func (k *countingRevKV) count() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.reads
+}
+
+// VPS round: every watched pane polled the store revision on top of the
+// live mode's ping, whose response already carries it. A fresh observation
+// newer than the watch's own must be reused; anything else must be asked.
+func TestV3StoreRevReusesFreshObservations(t *testing.T) {
+	kv := &countingRevKV{revKV: revKV{fakeKV: newFakeKV(), rev: make(chan int64, 1), cur: 700}}
+	b := &v3Backend{cli: kv, timeout: time.Second}
+
+	if err := b.probe(); err != nil { // the ping
+		t.Fatal(err)
+	}
+	if kv.count() != 1 {
+		t.Fatalf("probe made %d reads", kv.count())
+	}
+	if rev, _, err := b.storeRev(time.Time{}); err != nil || rev != 700 || kv.count() != 1 {
+		t.Errorf("storeRev after a fresh ping = %d, %v with %d reads; want the ping's 700 and no read", rev, err, kv.count())
+	}
+	// Older than what the watch has seen: not good enough.
+	if _, _, err := b.storeRev(time.Now().Add(time.Millisecond)); err != nil || kv.count() != 2 {
+		t.Errorf("an observation older than the watch's must be re-read (reads=%d)", kv.count())
+	}
+	// Stale by age.
+	b.revMu.Lock()
+	b.revAt = time.Now().Add(-3 * watchCheck)
+	b.revMu.Unlock()
+	if _, _, err := b.storeRev(time.Time{}); err != nil || kv.count() != 3 {
+		t.Errorf("a stale observation was reused (reads=%d)", kv.count())
+	}
+}
+
+// A ping taken just before the watch delivered a newer write reports a
+// lower revision than the watch has seen. That is not a recreated cluster
+// and must not restart the watch (each restart costs a full refresh).
+func TestV3WatchIgnoresAnOlderPingRevision(t *testing.T) {
+	oldR, oldC := watchRetry, watchCheck
+	watchRetry, watchCheck = time.Millisecond, 30*time.Millisecond
+	defer func() { watchRetry, watchCheck = oldR, oldC }()
+
+	kv := &countingRevKV{revKV: revKV{fakeKV: newFakeKV(), rev: make(chan int64, 1), cur: 500}}
+	w := newFakeWatcher()
+	b := &v3Backend{cli: kv, watcher: w, timeout: time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	feed := make(chan clientv3.WatchResponse, 1)
+	w.chans <- feed
+	out := b.watch(ctx, "/")
+	<-w.prefixes
+	<-w.revs
+
+	_ = b.probe() // the ping sees 500 ...
+	kv.mu.Lock()
+	kv.cur = 510 // ... then a write lands and the watch delivers it
+	kv.mu.Unlock()
+	feed <- clientv3.WatchResponse{Header: etcdserverpb.ResponseHeader{Revision: 510},
+		Events: []*clientv3.Event{{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("/x")}}}}
+	recv(t, out)
+
+	select {
+	case ev := <-out:
+		t.Fatalf("spurious refresh %+v: an older ping revision was taken for a cluster going backwards", ev)
+	case <-time.After(5 * watchCheck):
+	}
+	cancel()
+	for range out {
+	}
+}
+
+// Review finding: an observation was stamped when its response was
+// processed, so a ping served at R but handled after the watch had seen R+1
+// counted as fresh and the watch restarted as if the cluster went
+// backwards. Stamps are now the send time, and a later-sent observation is
+// never overwritten by an earlier-sent one.
+func TestV3RevObservationsAreStampedAtSendTime(t *testing.T) {
+	b := &v3Backend{}
+	sent := time.Now()
+	seenAt := sent.Add(time.Millisecond) // the watch delivered R+1 here
+	b.noteRev(500, sent)                 // the ping's R, handled later
+	if _, at := b.lastRev(); at.Before(seenAt) == false {
+		t.Fatalf("observation stamped %v, not before the watch's %v", at, seenAt)
+	}
+	// Racing pings: the one sent later wins whatever order they land in.
+	b.noteRev(520, sent.Add(2*time.Millisecond))
+	b.noteRev(510, sent.Add(time.Millisecond))
+	if rev, _ := b.lastRev(); rev != 520 {
+		t.Errorf("lastRev = %d; an earlier-sent response overwrote a later one", rev)
+	}
 }

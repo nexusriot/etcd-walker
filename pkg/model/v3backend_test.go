@@ -29,6 +29,17 @@ type fakeKV struct {
 	// compactRev makes Gets below this revision fail with ErrCompacted,
 	// modelling a compacted cluster.
 	compactRev int64
+	// modRevs overrides the fixed fakeModRev per key, for compares.
+	modRevs map[string]int64
+	// calls counts requests by kind ("Get", "Put", "Delete", "Txn"), so
+	// tests can pin how many round trips an operation costs.
+	calls map[string]int
+	// beforeTxn, when set, runs as a Txn commits — a concurrent writer
+	// landing between an operation's read and its write.
+	beforeTxn func()
+	// txnErr, when set, decides a Txn's error from its op count (e.g. a
+	// server with a low --max-txn-ops).
+	txnErr func(ops int) error
 }
 
 type fakeRev struct {
@@ -38,9 +49,11 @@ type fakeRev struct {
 
 func newFakeKV() *fakeKV {
 	return &fakeKV{
-		store:  map[string]string{},
-		leases: map[string]int64{},
-		hist:   map[string][]fakeRev{},
+		store:   map[string]string{},
+		leases:  map[string]int64{},
+		hist:    map[string][]fakeRev{},
+		modRevs: map[string]int64{},
+		calls:   map[string]int{},
 	}
 }
 
@@ -89,9 +102,16 @@ func (f *fakeKV) kv(key string) *mvccpb.KeyValue {
 		Value:          []byte(f.store[key]),
 		Lease:          f.leases[key],
 		CreateRevision: fakeCreateRev,
-		ModRevision:    fakeModRev,
+		ModRevision:    f.modRevOf(key),
 		Version:        fakeVersion,
 	}
+}
+
+func (f *fakeKV) modRevOf(key string) int64 {
+	if r, ok := f.modRevs[key]; ok {
+		return r
+	}
+	return fakeModRev
 }
 
 // opLease extracts the lease id a Put would carry. clientv3.Op has no
@@ -115,6 +135,17 @@ func hdr() *etcdserverpb.ResponseHeader {
 }
 
 func (f *fakeKV) Get(_ context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	f.count("Get")
+	return f.get(key, opts...)
+}
+
+func (f *fakeKV) count(kind string) {
+	if f.calls != nil {
+		f.calls[kind]++
+	}
+}
+
+func (f *fakeKV) get(key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	op := clientv3.OpGet(key, opts...)
 	resp := &clientv3.GetResponse{Header: hdr()}
 	if rev := op.Rev(); rev > 0 && f.compactRev > 0 && rev < f.compactRev {
@@ -167,6 +198,7 @@ func (f *fakeKV) Get(_ context.Context, key string, opts ...clientv3.OpOption) (
 }
 
 func (f *fakeKV) Put(_ context.Context, key, val string, opts ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	f.count("Put")
 	f.store[key] = val
 	if l := opLease(key, val, opts); l != 0 {
 		f.leases[key] = l
@@ -177,6 +209,11 @@ func (f *fakeKV) Put(_ context.Context, key, val string, opts ...clientv3.OpOpti
 }
 
 func (f *fakeKV) Delete(_ context.Context, key string, opts ...clientv3.OpOption) (*clientv3.DeleteResponse, error) {
+	f.count("Delete")
+	return f.del(key, opts...)
+}
+
+func (f *fakeKV) del(key string, opts ...clientv3.OpOption) (*clientv3.DeleteResponse, error) {
 	op := clientv3.OpDelete(key, opts...)
 	n := int64(0)
 	if len(op.RangeBytes()) > 0 {
@@ -199,7 +236,158 @@ func (f *fakeKV) Compact(context.Context, int64, ...clientv3.CompactOption) (*cl
 func (f *fakeKV) Do(context.Context, clientv3.Op) (clientv3.OpResponse, error) {
 	return clientv3.OpResponse{}, nil
 }
-func (f *fakeKV) Txn(context.Context) clientv3.Txn { return nil }
+func (f *fakeKV) Txn(context.Context) clientv3.Txn {
+	f.count("Txn")
+	return &kvTxn{kv: f}
+}
+
+// kvTxn is a Txn over fakeKV evaluating the compares the backend issues:
+// CreateRevision = 0 (absence) and ModRevision = / < on a key or a prefix.
+//
+// Like the real client it panics on calls out of If → Then → Else order.
+type kvTxn struct {
+	kv               *fakeKV
+	cmps             []clientv3.Cmp
+	thenOps, elseOps []clientv3.Op
+	stage            int // 1 after If, 2 after Then, 3 after Else
+}
+
+func (t *kvTxn) step(to int, name string) {
+	if t.stage >= to {
+		panic("kvTxn: " + name + " called out of order (the real client panics too)")
+	}
+	t.stage = to
+}
+
+func (t *kvTxn) If(cs ...clientv3.Cmp) clientv3.Txn {
+	t.step(1, "If")
+	t.cmps = append(t.cmps, cs...)
+	return t
+}
+func (t *kvTxn) Then(ops ...clientv3.Op) clientv3.Txn {
+	t.step(2, "Then")
+	t.thenOps = append(t.thenOps, ops...)
+	return t
+}
+func (t *kvTxn) Else(ops ...clientv3.Op) clientv3.Txn {
+	t.step(3, "Else")
+	t.elseOps = append(t.elseOps, ops...)
+	return t
+}
+
+func (t *kvTxn) cmpHolds(c clientv3.Cmp) bool {
+	f := t.kv
+	var keys []string
+	if len(c.RangeEnd) > 0 {
+		for k := range f.store {
+			if strings.HasPrefix(k, string(c.Key)) {
+				keys = append(keys, k)
+			}
+		}
+	} else {
+		keys = []string{string(c.Key)}
+	}
+	for _, k := range keys {
+		_, live := f.store[k]
+		var got, want int64
+		switch u := c.TargetUnion.(type) {
+		case *etcdserverpb.Compare_CreateRevision:
+			want = u.CreateRevision
+			if live {
+				got = fakeCreateRev
+			}
+		case *etcdserverpb.Compare_ModRevision:
+			want = u.ModRevision
+			if live {
+				got = f.modRevOf(k)
+			}
+		default:
+			panic("kvTxn: unsupported compare target")
+		}
+		switch c.Result {
+		case etcdserverpb.Compare_EQUAL:
+			if got != want {
+				return false
+			}
+		case etcdserverpb.Compare_LESS:
+			if got >= want {
+				return false
+			}
+		default:
+			panic("kvTxn: unsupported compare result")
+		}
+	}
+	return true
+}
+
+func (t *kvTxn) Commit() (*clientv3.TxnResponse, error) {
+	f := t.kv
+	if f.txnErr != nil {
+		n := len(t.thenOps)
+		if len(t.elseOps) > n {
+			n = len(t.elseOps)
+		}
+		if len(t.cmps) > n {
+			n = len(t.cmps)
+		}
+		if err := f.txnErr(n); err != nil {
+			return nil, err
+		}
+	}
+	if f.beforeTxn != nil {
+		hook := f.beforeTxn
+		f.beforeTxn = nil
+		hook()
+	}
+	ok := true
+	for _, c := range t.cmps {
+		ok = ok && t.cmpHolds(c)
+	}
+	resp := &clientv3.TxnResponse{Header: hdr(), Succeeded: ok}
+	ops := t.elseOps
+	if ok {
+		ops = t.thenOps
+	}
+	for _, op := range ops {
+		k := string(op.KeyBytes())
+		var rangeOpts []clientv3.OpOption
+		if len(op.RangeBytes()) > 0 {
+			rangeOpts = append(rangeOpts, clientv3.WithRange(string(op.RangeBytes())))
+		}
+		switch {
+		case op.IsPut():
+			f.store[k] = string(op.ValueBytes())
+			if l := reflect.ValueOf(op).FieldByName("leaseID").Int(); l != 0 {
+				f.leases[k] = l
+			} else {
+				delete(f.leases, k)
+			}
+			resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+				Response: &etcdserverpb.ResponseOp_ResponsePut{ResponsePut: &etcdserverpb.PutResponse{}}})
+		case op.IsGet():
+			if op.Rev() > 0 {
+				rangeOpts = append(rangeOpts, clientv3.WithRev(op.Rev()))
+			}
+			if op.IsKeysOnly() {
+				rangeOpts = append(rangeOpts, clientv3.WithKeysOnly())
+			}
+			gr, err := f.get(k, rangeOpts...)
+			if err != nil {
+				return nil, err
+			}
+			// Nested ranges carry a bare header, like the real server's.
+			rr := (*etcdserverpb.RangeResponse)(gr)
+			rr.Header = &etcdserverpb.ResponseHeader{}
+			resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+				Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: rr}})
+		case op.IsDelete():
+			dr, _ := f.del(k, rangeOpts...)
+			resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+				Response: &etcdserverpb.ResponseOp_ResponseDeleteRange{ResponseDeleteRange: (*etcdserverpb.DeleteRangeResponse)(dr)}})
+		}
+	}
+	return resp, nil
+}
 
 func newTestBackend(seed map[string]string) (*v3Backend, *fakeKV) {
 	kv := newFakeKV()

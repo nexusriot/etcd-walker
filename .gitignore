@@ -45,6 +45,8 @@ go.work.sum
 # logs in a mktemp dir it removes; these cover running e2e.py directly: the
 # binary `make e2e-bin` builds and the default certificate and state dirs
 # (per-scenario *.stderr captures and undo snapshots live under state/).
+# perf.py (the request profiler) needs nothing here: it keeps its state in
+# /tmp/ew-perf-state and writes JSON only where --json points.
 /test/e2e/etcd-walker
 /test/e2e/certs/
 /test/e2e/state/

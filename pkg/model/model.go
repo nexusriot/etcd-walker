@@ -11,12 +11,14 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	// v3 client
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -165,34 +167,38 @@ func (m *Model) History(key string, limit int) ([]*Revision, bool, error) {
 // skipped (existing directories never block a write). It returns how many
 // keys were written and skipped; on the first write error it returns early
 // with the counts accumulated so far.
+//
+// The writes are batched (v3: a few transactions instead of a read and a
+// write per key), so the counts on error reflect whole batches: a batch that
+// failed wrote nothing. Keys that normalize to the same path ("a", "/a/")
+// are written once — the first in sorted order wins, the rest are skipped.
 func (m *Model) Import(items map[string]string, overwrite bool) (written, skipped int, err error) {
-	for rawKey, value := range items {
+	raw := make([]string, 0, len(items))
+	for k := range items {
+		raw = append(raw, k)
+	}
+	sort.Strings(raw)
+	seen := make(map[string]bool, len(raw))
+	pairs := make([]kvPair, 0, len(raw))
+	for _, rawKey := range raw {
 		key := normPath(rawKey)
-		if key == "/" {
-			skipped++
-			continue
-		}
 		// Same guard create() applies interactively: a `.dir` key is the
 		// internal directory marker, invisible in listings, and writing one
 		// would turn its parent into a phantom directory. Export omits these,
 		// so skipping keeps an export/import round-trip faithful.
-		if IsReservedName(path.Base(key)) {
+		if key == "/" || IsReservedName(path.Base(key)) || seen[key] {
 			skipped++
 			continue
 		}
-		if !overwrite {
-			if n, gerr := m.backend.get(key, 0); gerr == nil && n != nil && !n.IsDir {
-				skipped++
-				continue
-			}
-		}
-		if serr := m.backend.set(key, value); serr != nil {
-			return written, skipped, fmt.Errorf("import %s: %w", key, serr)
-		}
-		written++
+		seen[key] = true
+		pairs = append(pairs, kvPair{key: key, value: items[rawKey]})
 	}
-	return written, skipped, nil
+	w, s, err := m.backend.importItems(pairs, overwrite)
+	return w, skipped + s, err
 }
+
+// kvPair is one normalized key and the value to write there.
+type kvPair struct{ key, value string }
 
 type backend interface {
 	proto() string
@@ -218,6 +224,9 @@ type backend interface {
 	history(key string, limit int) ([]*Revision, bool, error)
 	authStatus() (enabled bool, known bool, err error)
 	export(dir string, rev int64) (map[string]string, error)
+	// importItems writes normalized pairs; without overwrite, keys that
+	// already hold a value are skipped (see Model.Import).
+	importItems(items []kvPair, overwrite bool) (written, skipped int, err error)
 	// revision reports the store's current revision.
 	revision() (int64, error)
 }
@@ -325,6 +334,127 @@ type v3Backend struct {
 	tlsCfg  *tls.Config
 	addr    string
 	timeout time.Duration
+	// txnOps caps operations per transaction; 0 means etcd's default
+	// --max-txn-ops. It is lowered when a server refuses a batch as too big.
+	txnOps int
+	// revMu guards the last store revision a response reported and when,
+	// shared by the ping and every watch's backwards-revision check.
+	revMu  sync.Mutex
+	revObs int64
+	revAt  time.Time
+}
+
+// noteRev records the store revision a response header reported, stamped
+// with when the request was SENT: the server served it no earlier than
+// that, so a watch event delivered after the stamp is never older than the
+// observation. Stamping on receipt let a ping served at R but processed
+// after the watch saw R+1 pass for fresh, and the watch then took the
+// cluster for one that went backwards (review finding). Of two racing
+// observations the one sent later wins.
+func (b *v3Backend) noteRev(rev int64, sent time.Time) {
+	if rev <= 0 {
+		return
+	}
+	b.revMu.Lock()
+	if !sent.Before(b.revAt) {
+		b.revObs, b.revAt = rev, sent
+	}
+	b.revMu.Unlock()
+}
+
+func (b *v3Backend) lastRev() (int64, time.Time) {
+	b.revMu.Lock()
+	defer b.revMu.Unlock()
+	return b.revObs, b.revAt
+}
+
+const (
+	// defaultMaxTxnOps is etcd's default --max-txn-ops.
+	defaultMaxTxnOps = 128
+	// txnByteBudget keeps a batch well under etcd's default 1.5 MiB
+	// --max-request-bytes. A single larger value still goes alone.
+	txnByteBudget = 1 << 20
+	// historyWatchSpan bounds how many store revisions a history read may
+	// ask the server to replay in one watch (see history). Replaying is one
+	// round trip instead of one per version, but the server scans every
+	// revision in the span, whichever key it touched.
+	historyWatchSpan = 10000
+)
+
+func (b *v3Backend) maxOps() int {
+	if b.txnOps > 0 {
+		return b.txnOps
+	}
+	return defaultMaxTxnOps
+}
+
+// batchLen returns how many of the leading items fit in one transaction:
+// at most maxOps of them and, past the first, at most txnByteBudget bytes.
+func batchLen(n, maxOps int, size func(i int) int) int {
+	bytes := 0
+	for i := 0; i < n; i++ {
+		if i >= maxOps {
+			return i
+		}
+		bytes += size(i)
+		if i > 0 && bytes > txnByteBudget {
+			return i
+		}
+	}
+	return n
+}
+
+func opSize(op clientv3.Op) int { return len(op.KeyBytes()) + len(op.ValueBytes()) + 16 }
+
+// isBatchTooBig reports a transaction refused for its size: too many ops
+// for the server's --max-txn-ops, or too many bytes for its
+// --max-request-bytes (or the client's send limit) — both configurable
+// below the defaults the batches are sized for. A request past the server's
+// gRPC receive limit (--max-request-bytes plus 512 KiB) never reaches etcd
+// and comes back as a gRPC ResourceExhausted "received message larger than
+// max" instead; it used to fail the whole import on a server with a lowered
+// limit (VPS round 5). A smaller batch fixes all of them.
+func isBatchTooBig(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, rpctypes.ErrTooManyOps) || errors.Is(err, rpctypes.ErrRequestTooLarge) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "too many operations in txn request") ||
+		strings.Contains(s, "request is too large") ||
+		strings.Contains(s, "trying to send message larger than max") ||
+		strings.Contains(s, "received message larger than max")
+}
+
+// commitOps applies ops in as few transactions as the server accepts. Each
+// transaction is atomic, the whole sequence is not. guard, when given, is
+// checked by the transaction holding the last op: if it fails that batch is
+// not applied and commitOps reports false (every earlier batch has landed).
+func (b *v3Backend) commitOps(ops []clientv3.Op, guard ...clientv3.Cmp) (bool, error) {
+	for len(ops) > 0 {
+		n := batchLen(len(ops), b.maxOps(), func(i int) int { return opSize(ops[i]) })
+		ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
+		txn := b.cli.Txn(ctx)
+		if n == len(ops) && len(guard) > 0 {
+			txn = txn.If(guard...)
+		}
+		resp, err := txn.Then(ops[:n]...).Commit()
+		cancel()
+		if err != nil {
+			if isBatchTooBig(err) && n > 1 {
+				b.txnOps = n / 2
+				continue
+			}
+			return false, err
+		}
+		if !resp.Succeeded {
+			return false, nil
+		}
+		ops = ops[n:]
+	}
+	return true, nil
 }
 
 func isAuthRequiredErr(err error) bool {
@@ -427,8 +557,28 @@ func (b *v3Backend) close() {
 func (b *v3Backend) probe() error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
 	defer cancel()
-	_, err := b.cli.Get(ctx, "/", clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
+	sent := time.Now()
+	resp, err := b.cli.Get(ctx, "/", clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
+	if err == nil {
+		b.noteRev(resp.Header.GetRevision(), sent)
+	}
+	if isPermissionDenied(err) {
+		// The server took our credentials (a wrong password fails with
+		// "invalid user ID or password", none at all with "user name is
+		// empty") but the role may not read "/": one scoped to a prefix
+		// such as /app/, the usual multi-tenant setup. The cluster is
+		// reachable and we are logged in; refusing to start made the tool
+		// unusable for every such user (VPS round, found pre-existing).
+		return nil
+	}
 	return err
+}
+
+// isPermissionDenied reports an authenticated request the user's role does
+// not allow.
+func isPermissionDenied(err error) bool {
+	return err != nil && (errors.Is(err, rpctypes.ErrPermissionDenied) ||
+		strings.Contains(err.Error(), "permission denied"))
 }
 
 // ttlForLease returns the remaining seconds for a lease id, or 0 when the
@@ -527,10 +677,12 @@ func atRev(rev int64, opts ...clientv3.OpOption) []clientv3.OpOption {
 func (b *v3Backend) revision() (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
 	defer cancel()
+	sent := time.Now()
 	resp, err := b.cli.Get(ctx, "/", clientv3.WithCountOnly())
 	if err != nil {
 		return 0, err
 	}
+	b.noteRev(resp.Header.GetRevision(), sent)
 	return resp.Header.GetRevision(), nil
 }
 
@@ -616,12 +768,18 @@ func (b *v3Backend) get(key string, rev int64) (*Node, error) {
 	defer cancel()
 
 	k := normPath(key)
+	pfx := withTrail(k)
 
-	exact, err := b.cli.Get(ctx, k, atRev(rev)...)
+	// The key itself and the directory probe go out together as one
+	// read-only transaction: a directory or a missing key used to cost a
+	// second round trip. A user whose role covers the key but not the
+	// prefix below it gets "permission denied" for the pair; for them fall
+	// back to asking one at a time, exactly as before.
+	exact, dirProbe, err := b.getPair(ctx, k, pfx, rev)
 	if err != nil {
 		return nil, err
 	}
-	if exact.Count > 0 {
+	if len(exact.Kvs) > 0 {
 		kv := exact.Kvs[0]
 		return &Node{
 			Name:      k,
@@ -636,12 +794,12 @@ func (b *v3Backend) get(key string, rev int64) (*Node, error) {
 		}, nil
 	}
 
-	pfx := withTrail(k)
-	dirProbe, err := b.cli.Get(ctx, pfx, atRev(rev, clientv3.WithPrefix(), clientv3.WithLimit(1))...)
-	if err != nil {
-		return nil, err
+	if dirProbe == nil {
+		if dirProbe, err = b.cli.Get(ctx, pfx, atRev(rev, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))...); err != nil {
+			return nil, err
+		}
 	}
-	if dirProbe.Count > 0 {
+	if len(dirProbe.Kvs) > 0 {
 		return &Node{
 			Name:      k,
 			IsDir:     true,
@@ -650,6 +808,41 @@ func (b *v3Backend) get(key string, rev int64) (*Node, error) {
 	}
 
 	return nil, fmt.Errorf("not found: %s", k)
+}
+
+// getPair reads key k and probes for anything under pfx in one round trip.
+// dirProbe is nil when only the exact read could be made (the fallback for
+// a role without access to the prefix); the caller probes itself if needed.
+func (b *v3Backend) getPair(ctx context.Context, k, pfx string, rev int64) (exact, dirProbe *clientv3.GetResponse, err error) {
+	resp, err := b.cli.Txn(ctx).Then(
+		clientv3.OpGet(k, atRev(rev)...),
+		clientv3.OpGet(pfx, atRev(rev, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))...),
+	).Commit()
+	if err == nil && len(resp.Responses) == 2 {
+		exact = (*clientv3.GetResponse)(resp.Responses[0].GetResponseRange())
+		dirProbe = (*clientv3.GetResponse)(resp.Responses[1].GetResponseRange())
+		if exact != nil && dirProbe != nil {
+			// Ranges nested in a txn carry a bare header (no cluster id);
+			// the transaction's own header is the authoritative one.
+			exact.Header, dirProbe.Header = resp.Header, resp.Header
+			return exact, dirProbe, nil
+		}
+	}
+	if err != nil && !isAuthRequiredErr(err) {
+		return nil, nil, err
+	}
+	exact, err = b.cli.Get(ctx, k, atRev(rev)...)
+	if isPermissionDenied(err) {
+		// A role granted the prefix "k/" but not the key "k" itself — the
+		// usual shape of a scoped role — must still be able to open its own
+		// directory: probe below it instead of giving up on the key's denial.
+		probe, perr := b.cli.Get(ctx, pfx, atRev(rev, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))...)
+		if perr != nil {
+			return nil, nil, err
+		}
+		return &clientv3.GetResponse{Header: probe.Header}, probe, nil
+	}
+	return exact, nil, err
 }
 
 func (b *v3Backend) set(key, value string) error {
@@ -802,22 +995,48 @@ func (b *v3Backend) treeTimeout() time.Duration {
 }
 
 // copyPrefix writes every key under oldPfx to the same relative path under
-// newPfx, re-attaching each key's lease so expiring keys stay expiring. Both
-// prefixes must already carry their trailing slash.
-func (b *v3Backend) copyPrefix(ctx context.Context, oldPfx, newPfx string) error {
+// newPfx, re-attaching each key's lease so expiring keys stay expiring, and
+// with move also deletes oldPfx. Both prefixes must carry their trailing
+// slash.
+//
+// The writes go out as batched transactions (one round trip per ~128 keys
+// rather than one per key — per-key Puts ran a 300-key copy over a 140 ms
+// link into the deadline, leaving half a copy behind). A tree that fits in
+// one transaction is copied, or moved, atomically. A move deletes the
+// source only if no key under it was written since it was read: otherwise
+// that write would be lost, being neither in the copy nor left behind.
+// etcd's prefix compare only sees keys that still exist, so a key DELETED
+// meanwhile is not caught: it is carried to the new path from the read
+// (see DESIGN L-13).
+func (b *v3Backend) copyPrefix(oldPfx, newPfx string, move bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
 	resp, err := b.cli.Get(ctx, oldPfx, clientv3.WithPrefix())
+	cancel()
 	if err != nil {
 		return err
 	}
+	ops := make([]clientv3.Op, 0, len(resp.Kvs)+1)
 	for _, kv := range resp.Kvs {
 		newKey := newPfx + strings.TrimPrefix(string(kv.Key), oldPfx)
 		var opts []clientv3.OpOption
 		if kv.Lease != 0 {
 			opts = append(opts, clientv3.WithLease(clientv3.LeaseID(kv.Lease)))
 		}
-		if _, err := b.cli.Put(ctx, newKey, string(kv.Value), opts...); err != nil {
-			return err
-		}
+		ops = append(ops, clientv3.OpPut(newKey, string(kv.Value), opts...))
+	}
+	if !move {
+		_, err := b.commitOps(ops)
+		return err
+	}
+	ops = append(ops, clientv3.OpDelete(oldPfx, clientv3.WithPrefix()))
+	unchanged := clientv3.Compare(clientv3.ModRevision(oldPfx).WithPrefix(), "<", resp.Header.GetRevision()+1)
+	ok, err := b.commitOps(ops, unchanged)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s changed while it was being moved; the source was left in place (check %s for a partial copy)",
+			strings.TrimSuffix(oldPfx, "/"), strings.TrimSuffix(newPfx, "/"))
 	}
 	return nil
 }
@@ -826,23 +1045,14 @@ func (b *v3Backend) renameDir(oldDir, newDir string) error {
 	if err := renameDirGuard(oldDir, newDir); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
-	defer cancel()
-
-	if err := b.copyPrefix(ctx, withTrail(oldDir), withTrail(newDir)); err != nil {
-		return err
-	}
-	_, err := b.cli.Delete(ctx, withTrail(oldDir), clientv3.WithPrefix())
-	return err
+	return b.copyPrefix(withTrail(oldDir), withTrail(newDir), true)
 }
 
 func (b *v3Backend) copyDir(srcDir, dstDir string) error {
 	if err := copyDirGuard(srcDir, dstDir); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
-	defer cancel()
-	return b.copyPrefix(ctx, withTrail(srcDir), withTrail(dstDir))
+	return b.copyPrefix(withTrail(srcDir), withTrail(dstDir), false)
 }
 
 func (b *v3Backend) copyKey(src, dst string) error {
@@ -874,12 +1084,15 @@ func (b *v3Backend) renameKey(oldKey, newKey string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout*2)
 	defer cancel()
 
-	old := normPath(oldKey)
+	old, nk := normPath(oldKey), normPath(newKey)
+	if old == nk {
+		return fmt.Errorf("source and target are the same key: %s", old)
+	}
 	resp, err := b.cli.Get(ctx, old)
 	if err != nil {
 		return err
 	}
-	if resp.Count == 0 {
+	if len(resp.Kvs) == 0 {
 		return fmt.Errorf("key not found: %s", old)
 	}
 	kv := resp.Kvs[0]
@@ -888,11 +1101,20 @@ func (b *v3Backend) renameKey(oldKey, newKey string) error {
 	if kv.Lease != 0 {
 		opts = append(opts, clientv3.WithLease(clientv3.LeaseID(kv.Lease)))
 	}
-	if _, err := b.cli.Put(ctx, normPath(newKey), string(kv.Value), opts...); err != nil {
+	// Write the new key and drop the old one in one transaction, and only if
+	// the old key still holds what was read: no half-done rename (a copy
+	// without the delete) and no write someone made meanwhile lost to it.
+	txn, err := b.cli.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(old), "=", kv.ModRevision)).
+		Then(clientv3.OpPut(nk, string(kv.Value), opts...), clientv3.OpDelete(old)).
+		Commit()
+	if err != nil {
 		return err
 	}
-	_, err = b.cli.Delete(ctx, old)
-	return err
+	if !txn.Succeeded {
+		return fmt.Errorf("%s changed while it was being renamed; nothing was renamed", old)
+	}
+	return nil
 }
 
 func (b *v3Backend) export(dir string, rev int64) (map[string]string, error) {
@@ -919,6 +1141,87 @@ func (b *v3Backend) export(dir string, rev int64) (map[string]string, error) {
 		result[key] = string(kv.Value)
 	}
 	return result, nil
+}
+
+// importItems writes the pairs in batched transactions. Without overwrite
+// each batch is guarded: it lands only if none of its keys exists yet, and
+// when the guard fails the Else branch reports which ones do, so those are
+// skipped and the rest retried — still guarded, so a key someone creates
+// in between is skipped rather than clobbered. That is one or two round
+// trips per batch instead of a read and a write per key.
+func (b *v3Backend) importItems(items []kvPair, overwrite bool) (written, skipped int, err error) {
+	var retry []kvPair // the absent rest of a batch whose guard failed
+	stalls := 0
+	for len(items) > 0 || len(retry) > 0 {
+		var batch []kvPair
+		if len(retry) > 0 {
+			batch, retry = retry, nil
+		} else {
+			// A guarded batch names every key three times: compare, put, probe.
+			keyCopies := 3
+			if overwrite {
+				keyCopies = 1
+			}
+			n := batchLen(len(items), b.maxOps(), func(i int) int { return keyCopies*len(items[i].key) + len(items[i].value) + 16*keyCopies })
+			batch, items = items[:n], items[n:]
+		}
+		n := len(batch)
+		puts := make([]clientv3.Op, n)
+		for i, it := range batch {
+			puts[i] = clientv3.OpPut(it.key, it.value)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
+		txn := b.cli.Txn(ctx)
+		if overwrite {
+			txn = txn.Then(puts...)
+		} else {
+			cmps := make([]clientv3.Cmp, n)
+			probes := make([]clientv3.Op, n)
+			for i, it := range batch {
+				cmps[i] = clientv3.Compare(clientv3.CreateRevision(it.key), "=", 0)
+				probes[i] = clientv3.OpGet(it.key, clientv3.WithKeysOnly())
+			}
+			txn = txn.If(cmps...).Then(puts...).Else(probes...)
+		}
+		resp, terr := txn.Commit()
+		cancel()
+		if terr != nil {
+			if isBatchTooBig(terr) && n > 1 {
+				b.txnOps = n / 2
+				items = append(append(make([]kvPair, 0, n+len(items)), batch...), items...)
+				continue
+			}
+			if n > 1 {
+				return written, skipped, fmt.Errorf("import %s (batch of %d keys): %w", batch[0].key, n, terr)
+			}
+			return written, skipped, fmt.Errorf("import %s: %w", batch[0].key, terr)
+		}
+		if resp.Succeeded {
+			written += n
+			stalls = 0
+			continue
+		}
+		if len(resp.Responses) != n {
+			return written, skipped, fmt.Errorf("import %s: server answered %d of %d existence checks", batch[0].key, len(resp.Responses), n)
+		}
+		for i, r := range resp.Responses {
+			if rr := r.GetResponseRange(); rr != nil && len(rr.Kvs) > 0 {
+				skipped++
+			} else {
+				retry = append(retry, batch[i])
+			}
+		}
+		if len(retry) == n {
+			// The guard failed yet every key reads as absent: they are
+			// being created and deleted under us. Retry, but not forever.
+			if stalls++; stalls > 5 {
+				return written, skipped, fmt.Errorf("import %s: keys keep changing during the import", batch[0].key)
+			}
+		} else {
+			stalls = 0
+		}
+	}
+	return written, skipped, nil
 }
 
 func (b *v3Backend) search(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
@@ -982,9 +1285,15 @@ func isCompactedErr(err error) bool {
 // collecting versions newest-first. The walk ends at the key's creation
 // (Version == 1), at limit entries (truncated = true), or where compaction
 // has erased older revisions (returned without error: it IS the end of the
-// retrievable history). One round-trip per revision, so the whole walk runs
-// under the stretched export/search-style timeout. Only the key's current
-// incarnation is covered — a delete+recreate starts a fresh history.
+// retrievable history). Only the key's current incarnation is covered — a
+// delete+recreate starts a fresh history.
+//
+// Walking costs a round trip per version (100 versions over a 140 ms link
+// took 14 s), so when the incarnation is recent enough the versions are
+// first fetched in one go by replaying the key's writes through a watch
+// (historyByWatch); the walk then only covers what the replay could not —
+// the value that was live at a compaction point, or everything when the
+// replay is unavailable or too expensive for the server.
 func (b *v3Backend) history(key string, limit int) ([]*Revision, bool, error) {
 	timeout := b.timeout * 10
 	if timeout < 30*time.Second {
@@ -1008,6 +1317,14 @@ func (b *v3Backend) history(key string, limit int) ([]*Revision, bool, error) {
 	kv := resp.Kvs[0]
 	revs := []*Revision{{Rev: kv.ModRevision, Version: kv.Version, Value: string(kv.Value)}}
 
+	if kv.Version > 1 && limit > 1 {
+		if replayed := b.historyByWatch(ctx, k, kv, resp.Header.GetRevision(), limit); len(replayed) > 0 {
+			revs = replayed
+			oldest := replayed[len(replayed)-1]
+			kv = &mvccpb.KeyValue{ModRevision: oldest.Rev, Version: oldest.Version}
+		}
+	}
+
 	for kv.Version > 1 && len(revs) < limit {
 		prev, err := b.cli.Get(ctx, k, clientv3.WithRev(kv.ModRevision-1))
 		if err != nil {
@@ -1025,6 +1342,76 @@ func (b *v3Backend) history(key string, limit int) ([]*Revision, bool, error) {
 		revs = append(revs, &Revision{Rev: kv.ModRevision, Version: kv.Version, Value: string(kv.Value)})
 	}
 	return revs, kv.Version > 1 && len(revs) >= limit, nil
+}
+
+// historyByWatch replays the writes of key's current incarnation (cur is
+// its live KeyValue, storeRev the revision it was read at) with a watch
+// starting at its creation, and returns the newest limit of them, newest
+// first, ending at cur. If the start has been compacted the replay resumes
+// at the compaction point and returns the versions from there on; the
+// caller walks on for the rest. nil means "no replay": no watcher, a span
+// too long to make the server scan, or a watch that failed — the caller
+// falls back to the walk.
+func (b *v3Backend) historyByWatch(ctx context.Context, key string, cur *mvccpb.KeyValue, storeRev int64, limit int) []*Revision {
+	if b.watcher == nil || storeRev-cur.CreateRevision > historyWatchSpan {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, b.timeout*2)
+	defer cancel()
+	start := cur.CreateRevision
+	var got []*Revision // oldest first; trimmed to the newest limit
+	for attempt := 0; attempt < 2; attempt++ {
+		got = got[:0]
+		restart := false
+		wch := b.watcher.Watch(wctx, key, clientv3.WithRev(start), clientv3.WithFilterDelete())
+	recv:
+		for resp := range wch {
+			if resp.CompactRevision > cur.ModRevision {
+				// Compacted past the live version: nothing of this
+				// incarnation is left to replay, and a watch from there
+				// would only sit until the timeout (review finding).
+				return nil
+			}
+			if resp.CompactRevision > 0 {
+				start = resp.CompactRevision
+				restart = true
+				break
+			}
+			if resp.Err() != nil {
+				return nil
+			}
+			for _, ev := range resp.Events {
+				kv := ev.Kv
+				if ev.Type != clientv3.EventTypePut || kv == nil || kv.CreateRevision != cur.CreateRevision {
+					continue
+				}
+				if kv.ModRevision > cur.ModRevision {
+					break recv
+				}
+				got = append(got, &Revision{Rev: kv.ModRevision, Version: kv.Version, Value: string(kv.Value)})
+				if len(got) > limit {
+					got = got[1:]
+				}
+				if kv.ModRevision == cur.ModRevision {
+					break recv
+				}
+			}
+		}
+		if restart {
+			continue
+		}
+		// The replay must reach the version that was read, or it is not the
+		// same history (or the watch was cut short).
+		if len(got) == 0 || got[len(got)-1].Rev != cur.ModRevision {
+			return nil
+		}
+		out := make([]*Revision, len(got))
+		for i, r := range got {
+			out[len(got)-1-i] = r
+		}
+		return out
+	}
+	return nil
 }
 
 func (b *v3Backend) authStatus() (bool, bool, error) {
@@ -1236,8 +1623,14 @@ func (b *v2Backend) treeTimeout() time.Duration {
 // included. It always creates dstDir explicitly first — without that an
 // empty source directory would produce nothing at all (and, for rename,
 // then vanish with the delete).
-func (b *v2Backend) copyTree(ctx context.Context, srcDir, dstDir string) error {
+//
+// v2 has no transactions, so a tree is copied one node per request. Each
+// request gets its own timeout: a single deadline for the whole tree failed
+// any tree of more than ~140 nodes over a 140 ms link half-way through.
+func (b *v2Backend) copyTree(srcDir, dstDir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
 	resp, err := b.api.Get(ctx, srcDir, &clientv2.GetOptions{Recursive: true})
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -1246,23 +1639,31 @@ func (b *v2Backend) copyTree(ctx context.Context, srcDir, dstDir string) error {
 	if resp.Node.TTL > 0 {
 		mkOpts.TTL = time.Duration(resp.Node.TTL) * time.Second
 	}
-	if _, err := b.api.Set(ctx, dstDir, "", mkOpts); err != nil {
+	if err := b.setOne(dstDir, "", mkOpts); err != nil {
 		return err
 	}
 
-	return b.v2CopyNodes(ctx, resp.Node.Nodes, srcDir, dstDir)
+	return b.v2CopyNodes(resp.Node.Nodes, srcDir, dstDir)
+}
+
+// setOne is a single Set under its own per-request timeout.
+func (b *v2Backend) setOne(key, value string, opts *clientv2.SetOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	_, err := b.api.Set(ctx, key, value, opts)
+	return err
 }
 
 func (b *v2Backend) renameDir(oldDir, newDir string) error {
 	if err := renameDirGuard(oldDir, newDir); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
-	defer cancel()
-
-	if err := b.copyTree(ctx, oldDir, newDir); err != nil {
+	oldDir, newDir = normPath(oldDir), normPath(newDir)
+	if err := b.copyTree(oldDir, newDir); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
+	defer cancel()
 	_, err := b.api.Delete(ctx, oldDir, &clientv2.DeleteOptions{Dir: true, Recursive: true})
 	return err
 }
@@ -1271,9 +1672,7 @@ func (b *v2Backend) copyDir(srcDir, dstDir string) error {
 	if err := copyDirGuard(srcDir, dstDir); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), b.treeTimeout())
-	defer cancel()
-	return b.copyTree(ctx, normPath(srcDir), normPath(dstDir))
+	return b.copyTree(normPath(srcDir), normPath(dstDir))
 }
 
 func (b *v2Backend) copyKey(src, dst string) error {
@@ -1300,7 +1699,7 @@ func (b *v2Backend) copyKey(src, dst string) error {
 // v2CopyNodes recursively copies nodes from oldDir prefix to newDir prefix,
 // re-applying each node's remaining TTL so a rename does not silently make
 // expiring entries permanent.
-func (b *v2Backend) v2CopyNodes(ctx context.Context, nodes clientv2.Nodes, oldDir, newDir string) error {
+func (b *v2Backend) v2CopyNodes(nodes clientv2.Nodes, oldDir, newDir string) error {
 	for _, n := range nodes {
 		newKey := newDir + strings.TrimPrefix(n.Key, oldDir)
 		if n.Dir {
@@ -1308,10 +1707,10 @@ func (b *v2Backend) v2CopyNodes(ctx context.Context, nodes clientv2.Nodes, oldDi
 			if n.TTL > 0 {
 				opts.TTL = time.Duration(n.TTL) * time.Second
 			}
-			if _, err := b.api.Set(ctx, newKey, "", opts); err != nil {
+			if err := b.setOne(newKey, "", opts); err != nil {
 				return err
 			}
-			if err := b.v2CopyNodes(ctx, n.Nodes, oldDir, newDir); err != nil {
+			if err := b.v2CopyNodes(n.Nodes, oldDir, newDir); err != nil {
 				return err
 			}
 		} else {
@@ -1319,7 +1718,7 @@ func (b *v2Backend) v2CopyNodes(ctx context.Context, nodes clientv2.Nodes, oldDi
 			if n.TTL > 0 {
 				opts = &clientv2.SetOptions{TTL: time.Duration(n.TTL) * time.Second}
 			}
-			if _, err := b.api.Set(ctx, newKey, n.Value, opts); err != nil {
+			if err := b.setOne(newKey, n.Value, opts); err != nil {
 				return err
 			}
 		}
@@ -1330,6 +1729,10 @@ func (b *v2Backend) v2CopyNodes(ctx context.Context, nodes clientv2.Nodes, oldDi
 func (b *v2Backend) renameKey(oldKey, newKey string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout*2)
 	defer cancel()
+	if normPath(oldKey) == normPath(newKey) {
+		// Set-then-Delete of the same key would delete it.
+		return fmt.Errorf("source and target are the same key: %s", normPath(oldKey))
+	}
 	resp, err := b.api.Get(ctx, normPath(oldKey), nil)
 	if err != nil {
 		return err
@@ -1367,6 +1770,31 @@ func (b *v2Backend) export(dir string, rev int64) (map[string]string, error) {
 	result := make(map[string]string)
 	v2collectKeys(resp.Node.Nodes, result)
 	return result, nil
+}
+
+// importItems writes one key per request (v2 has no transactions). Without
+// overwrite the existence check rides on the write itself — a create that
+// the server refuses because the node exists — instead of a read first.
+func (b *v2Backend) importItems(items []kvPair, overwrite bool) (written, skipped int, err error) {
+	for _, it := range items {
+		ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+		var opts *clientv2.SetOptions
+		if !overwrite {
+			opts = &clientv2.SetOptions{PrevExist: clientv2.PrevNoExist}
+		}
+		_, serr := b.api.Set(ctx, it.key, it.value, opts)
+		cancel()
+		if serr != nil {
+			var e clientv2.Error
+			if !overwrite && errors.As(serr, &e) && e.Code == clientv2.ErrorCodeNodeExist {
+				skipped++
+				continue
+			}
+			return written, skipped, fmt.Errorf("import %s: %w", it.key, serr)
+		}
+		written++
+	}
+	return written, skipped, nil
 }
 
 func v2collectKeys(nodes clientv2.Nodes, result map[string]string) {

@@ -203,6 +203,9 @@ def sc_version():
 def sc_header_version(port, proto):
     t = TUI(f"-host 127.0.0.1 -port {port} -protocol {proto}")
     try:
+        # Startup is a few round trips; on a remote cluster (VPS round 2)
+        # the fixed 0.8 s launch pause was not always enough.
+        t.wait("Etcd-walker v.", timeout=10)
         h = t.header()
         assert f"Etcd-walker v.{VERSION or ''}" in h and f"protocol: {proto}" in h, h
         assert "LIVE" not in h, h
@@ -553,13 +556,16 @@ def sc_v2_ttl_expiry():
 
 def sc_v3_lease_expiry():
     wipe()
-    lease = ctl(V3, "lease", "grant", "3").split()[1]
+    # 8 s, not 3: against a remote cluster the three etcdctl round trips and
+    # the TUI start alone took longer than 3 s, so the key was gone before
+    # the walker ever listed it (VPS round 1).
+    lease = ctl(V3, "lease", "grant", "8").split()[1]
     ctl(V3, "put", "/exp", "x", f"--lease={lease}")
     v3put("/stay", "y")
     t = TUI(f"-port {V3} -protocol v3 -live")
     try:
         t.wait("exp")
-        t.wait("exp", timeout=12, absent=True)
+        t.wait("exp", timeout=20, absent=True)
         assert "stay" in t.screen()
     finally:
         t.stop()
@@ -858,6 +864,29 @@ ROUND2 = [
 
 
 # ---------- round 3: auth lifecycle, compaction, load ------------------------
+
+def gateway_txn_put(port, items):
+    """Seed many keys through the gateway, 100 per transaction — one PUT per
+    key took ~15 minutes for 3000 keys against a remote cluster."""
+    import base64
+    b = lambda s: base64.b64encode(s.encode()).decode()
+    items = list(items.items())
+    for i in range(0, len(items), 100):
+        ops = [{"request_put": {"key": b(k), "value": b(v)}} for k, v in items[i:i + 100]]
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{port}/v3/kv/txn", data=json.dumps({"success": ops}).encode(),
+            method="POST"), timeout=30).read()
+
+
+def gateway_count(port, prefix):
+    import base64
+    end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    body = json.dumps({"key": base64.b64encode(prefix.encode()).decode(),
+                       "range_end": base64.b64encode(end.encode()).decode(), "count_only": True}).encode()
+    r = json.loads(urllib.request.urlopen(urllib.request.Request(
+        f"http://127.0.0.1:{port}/v3/kv/range", data=body, method="POST"), timeout=30).read())
+    return int(r.get("count", 0))
+
 
 def gateway_put(port, k, v):
     import base64
@@ -1227,11 +1256,13 @@ def sc_history_restore_live():
 
 def sc_big_dir_live():
     wipe()
-    for i in range(3000):
-        gateway_put(V3, f"/big/k{i:04d}", "x")
+    gateway_txn_put(V3, {f"/big/k{i:04d}": "x" for i in range(3000)})
     t = TUI(f"-port {V3} -protocol v3 -live")
     try:
         goto(t, "/big/")
+        # What is measured is how fast a change shows, not the jump: on a
+        # remote, memory-starved test host the jump alone has taken > 6 s.
+        t.wait("[ /big/ ]", timeout=20)
         t.keys("End", delay=0.5)
         t.wait("k2999", timeout=6)
         t0 = time.time()
@@ -1702,6 +1733,121 @@ for _p in ("v3", "v2"):
         (f"b-dir-becomes-key-{_p}", lambda p=_p: sc_dir_becomes_key(p)),
     ]
 
+def v2count(prefix):
+    def walk(n):
+        return sum(walk(c) for c in n.get("nodes", []) or []) if n.get("dir") else 1
+    r = v2req("GET", prefix, recursive="true")
+    return walk(r["node"]) if "node" in r else 0
+
+
+def tree_count(proto, d):
+    return gateway_count(V3, d + "/") if proto == "v3" else v2count(d)
+
+
+def sc_big_tree_ops(proto):
+    """VPS round: duplicating or renaming a directory wrote one key per
+    request under a single 20 s deadline, so a few hundred keys over a
+    high-latency link failed half-way ("context deadline exceeded") and left
+    a partial copy. v3 now batches into transactions (a small tree moves
+    atomically); v2, which has no transactions, gives each write its own
+    timeout. Exercised through the UI, then checked key-for-key."""
+    wipe()
+    n = 300 if proto == "v3" else 160
+    if proto == "v3":
+        gateway_txn_put(V3, {f"/tree/s{i % 5}/k{i:04d}": f"v{i}" for i in range(n)})
+    else:
+        for i in range(n):
+            v2put(f"/tree/s{i % 5}/k{i:04d}", f"v{i}")
+    t = TUI(f"-port {port_of(proto)} -protocol {proto}")
+    try:
+        t.wait("tree/")
+        t.keys("Home", "Down", delay=0.4)
+        assert t.focused_path() == "/tree", t.focused_path()
+        t.keys("C-d", delay=0.6)                 # duplicate -> /tree-copy
+        t.keys("Tab", "Enter", delay=0.5)
+        # A copy in the same directory lands the cursor on it (no modal).
+        deadline = time.time() + 90
+        while t.focused_path() != "/tree-copy" and time.time() < deadline:
+            assert "Failed to copy" not in t.screen(), t.screen()
+            time.sleep(0.3)
+        assert t.focused_path() == "/tree-copy", t.screen()
+        assert tree_count(proto, "/tree-copy") == n, tree_count(proto, "/tree-copy")
+        assert tree_count(proto, "/tree") == n
+        t.keys("C-r", delay=0.6)                 # rename -> /moved
+        t.keys("C-u"); t.type("moved")
+        t.keys("Tab", "Enter", delay=0.5)
+        deadline = time.time() + 90
+        while "moved/" not in t.screen() and time.time() < deadline:
+            assert "Failed" not in t.screen(), t.screen()
+            time.sleep(0.3)
+        t.wait("tree-copy/", timeout=10, absent=True)
+        assert tree_count(proto, "/moved") == n, tree_count(proto, "/moved")
+        assert tree_count(proto, "/tree-copy") == 0, tree_count(proto, "/tree-copy")
+        got = v3get("/moved/s2/k0002") if proto == "v3" else v2get("/moved/s2/k0002")
+        assert got == "v2", got
+        assert "error" not in t.screen().lower(), t.screen()
+    finally:
+        t.stop()
+
+
+def sc_cursor_burst(proto):
+    """VPS round: a held arrow key re-read every key it passed on the UI
+    thread. A burst must land on the right key with its real value shown."""
+    wipe()
+    for i in range(25):
+        put(proto, f"/k{i:02d}", f"value-{i:02d}")
+    t = TUI(f"-port {port_of(proto)} -protocol {proto}")
+    try:
+        t.wait("k24")
+        t.keys("Home", delay=0.5)
+        sh(f"tmux -L {SOCK} send-keys -t {t.name} " + " ".join(["Down"] * 20))
+        t.wait("Full path: /k19", timeout=10)
+        t.wait("value-19", timeout=10)
+        t.wait("refreshing", absent=True, timeout=5)
+    finally:
+        t.stop()
+
+
+def sc_scoped_role():
+    """VPS round (pre-existing): a user whose role covers only a prefix —
+    readwrite on /app/, the usual multi-tenant setup — could not start the
+    walker at all ("v3 probe failed: permission denied", the probe reads /),
+    and could not jump into /app/ either (the key /app is outside the
+    grant). Both must work; / itself is honestly refused."""
+    for cmd in (["role", "add", "appscope"],
+                ["role", "grant-permission", "appscope", "--prefix=true", "readwrite", "/app/"],
+                ["user", "add", "appu:apppw"],
+                ["user", "grant-role", "appu", "appscope"]):
+        try:
+            ctl(AUTH, *cmd, user="root:rootpw")
+        except RuntimeError:
+            pass                                    # already set up by an earlier run
+    ctl(AUTH, "del", "/app/", "--prefix", user="root:rootpw")
+    ctl(AUTH, "put", "/app/a", "1", user="root:rootpw")
+    ctl(AUTH, "put", "/app/sub/b", "2", user="root:rootpw")
+    t = TUI(f"-host 127.0.0.1 -port {AUTH} -protocol v3 -username appu -password apppw")
+    try:
+        t.wait("permission denied", timeout=10)    # listing / is refused, honestly
+        assert "probe failed" not in t.screen(), t.screen()
+        t.keys("Enter", delay=0.5)
+        goto(t, "/app/")
+        t.wait("[ /app/ ]", timeout=10)
+        t.wait("sub/")
+        assert "Not found" not in t.screen(), t.screen()
+        select(t, "/app/a")
+        t.wait("Size:")
+    finally:
+        t.stop()
+
+
+VPS = [("vps-scoped-role", sc_scoped_role)]
+for _p in ("v3", "v2"):
+    VPS += [
+        (f"vps-big-tree-{_p}", lambda p=_p: sc_big_tree_ops(p)),
+        (f"vps-cursor-burst-{_p}", lambda p=_p: sc_cursor_burst(p)),
+    ]
+
+
 SCENARIOS = [
     ("version-flag", sc_version),
     ("header-v3", lambda: sc_header_version(V3, "v3")),
@@ -1726,7 +1872,7 @@ SCENARIOS += [
     ("unreachable", sc_unreachable),
     ("v2-ttl-expiry", sc_v2_ttl_expiry),
     ("v3-lease-expiry", sc_v3_lease_expiry),
-] + ROUND2 + ROUND3 + GAPS + FAULTS + ROUNDB
+] + ROUND2 + ROUND3 + GAPS + FAULTS + ROUNDB + VPS
 
 
 def ensure_auth():

@@ -69,6 +69,8 @@ etcd-walker/
 │   │   ├── model_test.go       Model→backend delegation wiring
 │   │   ├── integration_test.go `integration`-tagged, needs a real etcd
 │   │   ├── integration_live_test.go `integration`: CAS/Watch/Ping on v3 and v2
+│   │   ├── batching_test.go    request counts + corner cases of batched writes (§5.7)
+│   │   ├── rpc_budget_integration_test.go `integration`: per-op cost from server metrics
 │   │   └── helpers_test.go
 │   ├── controller/          UI state + keybindings + business glue
 │   │   ├── controller.go
@@ -90,6 +92,7 @@ etcd-walker/
 │   │   ├── version_test.go     header/version wiring
 │   │   ├── integration_test.go `integration`-tagged: delete/restore + history
 │   │   ├── flows_test.go       dialog flows driven headlessly (create/dup/jump)
+│   │   ├── focus_test.go       cursor-burst coalescing of details reads (B-31)
 │   │   └── helpers_test.go
 │   ├── view/                tview-based TUI rendering
 │   │   ├── view.go
@@ -101,13 +104,15 @@ etcd-walker/
 │       ├── clip.go
 │       └── clip_test.go
 │
-├── test/e2e/                tmux-driven end-to-end suite + docker compose (§15.3)
+├── test/e2e/                tmux-driven end-to-end suite + docker compose (§15.3),
+│                            perf.py: per-action request profile of the TUI (§10a)
 ├── .github/workflows/ci.yml  gofmt/vet/staticcheck/test/-race, cross-build, etcd, e2e
 ├── resources/               README / docs screenshots (captured from the real binary)
 ├── tools/screenshots/       regenerates them: drive the TUI in tmux, render ANSI → PNG
 ├── examples/                import-sample.json for the JSON import feature
 ├── DEBIAN/                  Debian packaging metadata
-├── packaging/               rpm spec + FreeBSD pkg writer (§10)
+├── packaging/               release builder image, rpm spec, FreeBSD pkg writer,
+│                            Windows NSIS installer script (§10)
 ├── Makefile                 cross-build matrix + deb/rpm/FreeBSD packages (preferred)
 ├── build-deb.sh             builds an amd64/arm64 .deb (legacy helper)
 ├── build-deb-arm64.sh       thin wrapper: build-deb.sh arm64
@@ -248,12 +253,17 @@ Two implementations satisfy it:
 Most exported `Model` methods are 1:1 wrappers over the interface. A few are
 worth calling out:
 
-* `Model.Import(items, overwrite)` — the one operation **not** backed by a
-  single interface method: a key/value bulk write implemented in terms of
-  `get`/`set`. Keys are normalized; the root path and the reserved `.dir`
-  marker are counted as skipped rather than written (the same guard
-  `create()` applies, and symmetric with `export`, which omits markers), and
-  in skip mode existing keys are left alone.
+* `Model.Import(items, overwrite)` — a key/value bulk write. The model
+  normalizes the keys (sorted, so the order is reproducible), counts the root
+  path, the reserved `.dir` marker (the same guard `create()` applies, and
+  symmetric with `export`, which omits markers) and keys that normalize onto
+  one already taken (`a` and `/a/`) as skipped, and hands the rest to the
+  backend's `importItems`. v3 writes them in batched transactions (§5.7): in
+  skip mode each batch is guarded by `CreateRevision = 0` on every key and
+  its `Else` branch reports which keys exist, so those are skipped and the
+  rest retried — still guarded, so a key created meanwhile is skipped, never
+  clobbered. v2 has no transactions: one create (`prevExist=false`) per key,
+  the server's "already exists" being the skip — no read first.
 * `Model.SetTTL(key, value, ttlSeconds)` — pass-through to `setTTL`; sets or
   clears a key's expiry (see §5.5).
 * `Model.SetKeepTTL(key, value, leaseID, ttlSeconds, expectModRev)` —
@@ -269,7 +279,13 @@ worth calling out:
 * `Model.CopyKey` / `Model.CopyDir` — duplicate a key or a whole subtree,
   carrying leases (v3) / TTLs (v2) along; overlapping source/target is
   rejected by `copyDirGuard`. Renames reuse the same copy machinery
-  (`copyPrefix` on v3, `copyTree` on v2) and add the delete.
+  (`copyPrefix` on v3, `copyTree` on v2) and add the delete. On v3 the copy
+  is batched (§5.7) and a move deletes the source only if no key under it
+  was written since it was read (a concurrent delete is not caught, L-13) (`ModRevision(prefix) < readRev+1`, checked by
+  the transaction that carries the delete); a tree that fits one transaction
+  moves atomically. `renameKey` is one guarded transaction (put new, delete
+  old, if the old key's ModRevision is unchanged) and refuses a rename onto
+  the same key, which used to put and then delete it.
 * `probe()` — cheap reachability/auth check used by `NewModel`: a keys-only
   `limit=1` range on v3, a non-recursive root listing on v2 — so startup
   never pulls the whole keyspace.
@@ -324,7 +340,9 @@ and `TLSSkipVerify` are folded into a `*tls.Config` and attached to the
 gRPC dial options. `TimeoutSeconds` (default 5) becomes the
 `DialTimeout` and the per-request `context.WithTimeout` budget so a
 broken server cannot hang the UI. Whole-subtree operations get stretched
-budgets: directory rename/copy use `4×` (min 20 s, `treeTimeout`), and
+budgets: directory rename/copy use `4×` (min 20 s, `treeTimeout`) — per
+transaction on v3 and per write on v2, never for the whole tree, which made
+any tree of more than ~140 keys fail half-way over a 140 ms link — and
 export/search use `10×` (min 30 s).
 
 ### 5.5 TTL / expiry
@@ -394,6 +412,17 @@ ends the walk *gracefully*: compaction is the natural end of retrievable
 history, not an error. Each step is one round-trip, so the walk runs under
 the stretched 10× timeout like export/search.
 
+A walk of 100 versions is 100 round trips (14 s over a 140 ms link), so
+`historyByWatch` first replays the incarnation's writes in one go: a watch
+on the key from its `CreateRevision` (`WithFilterDelete`), keeping the
+newest `limit` puts and stopping at the version that was read. A compacted
+start makes it resume at the compaction point; the walk then only adds what
+replay cannot see — the value live *at* the compaction point — and reaches
+`ErrCompacted` as before, so the result is the same history. Replay is
+skipped (plain walk) without a watcher, when the watch fails, or when more
+than `historyWatchSpan` (10 000) store revisions separate the creation from
+now: the server scans every revision in the span, whatever key it touched.
+
 The caller can tell why the list ends where it does: the bool means the
 limit was hit; otherwise an oldest entry with `Version > 1` means the rest
 was compacted, and `Version == 1` means the full history is present. The
@@ -404,6 +433,41 @@ revisions for the delete, far too expensive for a browsing hotkey).
 v2 keeps a per-key `modifiedIndex` but no previous values, so its `history`
 returns a descriptive "requires etcd v3" error which the controller
 surfaces as-is.
+
+### 5.7 Request economy
+
+Every operation was measured against a real etcd over a 140 ms link by the
+server's own counters (`rpc_budget_integration_test.go`, §10a). The rules
+that came out of it:
+
+* **Bulk writes are transactions.** `commitOps` packs puts into `Txn`s of at
+  most `defaultMaxTxnOps` (128, etcd's default `--max-txn-ops`) ops and
+  `txnByteBudget` (1 MiB, under the default 1.5 MiB `--max-request-bytes`)
+  bytes. A server configured lower refuses the batch; the batch is halved
+  and retried, and the smaller size kept for the session.
+* **A point read is one round trip.** `get` reads the key and probes for
+  children in a single read-only `Txn`, instead of a second request for
+  every directory or missing key. A role allowed the key but not the prefix
+  below it is refused the pair; it falls back to separate reads.
+* **No read before a write the server can check itself** — import's
+  existence check is the transaction's compare (v3) or the create's
+  precondition (v2).
+* **Idle live mode costs the ping only.** The ping's response carries the
+  store revision; the watches' backwards-revision check (B-21) reuses it
+  when it is recent and at least as new as what the watch has seen, instead
+  of each pane polling on its own.
+* **Cursor bursts cost two reads, not one per row** (§7).
+
+| Operation (300 keys, 140 ms RTT) | before | after |
+|---|---|---|
+| Import, skip mode | 900 RPCs, 2 min 8 s | 3 RPCs, 0.6 s |
+| Import, overwrite | 300 RPCs, 45 s | 3 RPCs, 0.4 s |
+| CopyDir / RenameDir | failed: deadline exceeded | 4 RPCs, 0.7 s |
+| History, 60 versions | 60 RPCs, 8.5 s | 2 RPCs, 0.3 s |
+| Get of a directory / missing key | 2 RPCs | 1 RPC |
+| Live idle, 20 s, two panes | 15 RPCs | 5 RPCs |
+| Cursor burst over 20 keys (held arrow) | 20 RPCs, 3.0 s | 2 RPCs, 0.2 s |
+| Import, 150 of 300 exist | 600 RPCs, 1 min 26 s | 4 RPCs, 0.6 s |
 
 ---
 
@@ -591,8 +655,17 @@ screens (§7.5).
 4. Restore the cursor from `position[currentDir]`.
 5. Cache the display ordering in `c.ordered` for `search()`.
 
-The selection handler that calls `fillDetails()` on every highlight move is
-installed once in `Run()` via `List.SetChangedFunc`.
+The selection handler is installed once in `Run()` via
+`List.SetChangedFunc` and goes through `onFocus`: an isolated move calls
+`fillDetails()` at once; a move within `focusBurstWindow` (120 ms) of the
+previous one — a held arrow key — draws only the key's path and
+"refreshing…" (never a cached value, B-7) and leaves one trailing
+`fillDetails()` for when the cursor rests, so a burst costs two reads instead
+of one per row (B-31). Directories cost no read and are always drawn at once.
+Every non-navigation key first completes a pending refresh
+(`settleDetails`), because Ctrl+Y and the TTL form's prefill read the node
+`fillDetails` refreshes; `detailsGen` drops a deferred refresh that another
+rendering (a live refresh, say) has overtaken.
 
 `fillDetails()` renders the right-hand pane for the highlighted node:
 path info (type, basename, parent, full path, depth), cluster info
@@ -761,7 +834,7 @@ trace without disturbing the interface.
 
 ### 9.3 Versioning
 
-The user-facing version (currently **0.11.1**) lives in exactly one place
+The user-facing version (currently **0.11.3**) lives in exactly one place
 since F-3: `var Version` in [pkg/version/version.go](../pkg/version/version.go).
 
 * The header and `etcd-walker -version` read it. `-version` prints version,
@@ -785,11 +858,40 @@ The `Makefile` is the primary entry point and encodes the full cross-build
 matrix; the shell scripts remain as thin legacy helpers.
 
 * `make` / `make help` — list every target with the resolved `VERSION`.
+* `make all` — **the release, built hermetically.** It builds the builder
+  image from [packaging/docker/Dockerfile](../packaging/docker/Dockerfile) and
+  runs `make release` inside it; the host needs only docker. What makes it
+  hermetic:
+  * the Go toolchain is the `golang` image matching `go.mod`'s `toolchain`
+    line, pinned by digest;
+  * `dpkg-deb`, `rpmbuild`, `makensis` and `python3` come from a dated
+    `snapshot.debian.org` archive, so a rebuild later installs the same
+    versions;
+  * every Go module is downloaded (checksum-verified against `go.sum`) when
+    the image is built, and the release then runs with `--network none` and
+    `GOPROXY=off`, so it cannot fetch anything;
+  * the image's build context is only the Dockerfile, `go.mod` and `go.sum`
+    (streamed as a tar), and its tag is a hash of those three, so editing any
+    of them builds a fresh image while an unchanged tree reuses the cached one.
+
+  The tree is mounted at `/src` and the build runs as the invoking user, so
+  `dist/` and `build/` stay theirs. The Go build cache persists in
+  `build/.builder-cache` (content-addressed, so it cannot serve stale
+  results; `make clean` drops it). `SOURCE_DATE_EPOCH` is the last commit's
+  time, and every artifact honours it — the debs and FreeBSD pkgs take
+  their mtimes from it, the rpm spec its build time and a fixed build host,
+  the NSIS installer stores no file dates — so **rebuilding a tree gives
+  byte-identical artifacts** (two consecutive `make all` runs produce the
+  same `SHA256SUMS`). `make builder-shell` opens a shell in the same
+  container.
+* `make release` — the same build with the host's own tools: `bins` plus
+  `packages`, then `checksums`.
 * `make x86_64` / `x86_64-static` / `linux-i686` / `freebsd-x86_64` /
-  `uconsole` / `pizero2w` / `pizero2w-armhf` / `darwin` / `windows` —
-  per-platform binaries written to `dist/` (`-trimpath -ldflags "-s -w"`,
-  `CGO_ENABLED=0` for the static/cross targets). `make bins` builds them
-  all; `make all` is `bins` plus `packages` (debs, rpms and FreeBSD pkgs).
+  `freebsd-arm64` / `uconsole` / `pizero2w` / `pizero2w-armhf` / `darwin` /
+  `windows` — per-platform binaries written to `dist/` (`-trimpath -ldflags
+  "-s -w"`, `CGO_ENABLED=0` for the static/cross targets). `make bins` builds
+  them all; `make packages` is the debs, rpms, FreeBSD pkgs and the Windows
+  installer.
   The `uconsole` (ClockworkPi CM4) and `pizero2w` targets are both
   `linux/arm64`; `pizero2w-armhf` is `linux/arm GOARM=7` for 32-bit Pi OS.
 * `make debs` — `.deb`s for `amd64`, `i386`, `arm64` and `armhf` under
@@ -814,8 +916,19 @@ matrix; the shell scripts remain as thin legacy helpers.
   paths, owned `root:wheel`, each file's hash recorded as `1$<sha256>`. The
   ABI is `FreeBSD:*:<arch>`: the binary is static and pkg matches the ABI with
   `fnmatch`, so one package covers every release.
-* `make all` — `bins` + `packages`, then `checksums`: the current
-  `VERSION`'s debs, rpms and pkgs are copied from `build/` into `dist/` and
+* `make windows-installer` — an NSIS installer for windows/amd64, built on
+  Linux by `makensis` from
+  [packaging/windows/etcd-walker.nsi](../packaging/windows/etcd-walker.nsi).
+  It installs `etcd-walker.exe` under Program Files, registers an
+  uninstaller in "Apps & features", adds Start-menu shortcuts and, as an
+  optional component on by default, appends the install directory to the
+  system `PATH` (removed again on uninstall). NSIS strings are capped at
+  `NSIS_MAX_STRLEN`, so a `PATH` that long is left untouched rather than
+  written back truncated, and the user is told to add the directory by
+  hand. Windows version resources need four numbers, so `0.12.0-rc1` is
+  stamped as `0.12.0.0`. Silent: `setup.exe /S`, `uninstall.exe /S`.
+* `make checksums` (the last step of `release`): the current
+  `VERSION`'s debs, rpms, pkgs and installer are copied from `build/` into `dist/` and
   `dist/SHA256SUMS` is written over that version's artifacts only (stale
   builds of other versions in `dist/` are not listed), so `dist/` is the
   complete, verifiable release. `checksums` runs as a sub-make after the
@@ -824,15 +937,18 @@ matrix; the shell scripts remain as thin legacy helpers.
 * `make test | test-race | vet | fmt | tidy | run | clean` — the usual
   developer shortcuts.
 
-Packaging prerequisites besides Go (the version in `go.mod`): `dpkg-deb`
-for debs, `rpmbuild` for rpms and `python3` for FreeBSD packages — on
-Debian/Ubuntu `sudo apt-get install dpkg rpm python3`. Outputs:
+`make all` needs only docker. For `make release` and the single targets,
+the prerequisites besides Go (the version in `go.mod`) are `dpkg-deb` for
+debs, `rpmbuild` for rpms, `python3` for FreeBSD packages and `makensis`
+for the Windows installer — on Debian/Ubuntu
+`sudo apt-get install dpkg rpm python3 nsis`. Outputs:
 
 | Artifact | Path | Install |
 |----------|------|---------|
 | deb | `build/etcd-walker_<version>_<arch>.deb` | `sudo apt install ./etcd-walker_…deb` |
 | rpm | `build/etcd-walker-<version>-1.<arch>.rpm` | `sudo dnf install ./etcd-walker-…rpm` |
 | FreeBSD pkg | `build/etcd-walker-<version>-freebsd-<arch>.pkg` | `pkg add ./etcd-walker-…pkg` |
+| Windows installer | `build/etcd-walker-<version>-windows-amd64-setup.exe` | run it, or `…-setup.exe /S` |
 | release | `dist/` + `dist/SHA256SUMS` | `sha256sum -c --ignore-missing SHA256SUMS` |
 
 `make checksums` regenerates `SHA256SUMS` from whatever has been built so
@@ -866,6 +982,8 @@ Four layers, all runnable from the Makefile:
 | Unit | `make test` / `make test-race` | Everything below, against in-memory fakes. Hermetic — no network, no screen. |
 | Coverage | `make cover` | Prints the total; `coverage.out` is git-ignored. |
 | Integration | `make test-integration` | The `integration`-tagged suites in `pkg/model` and `pkg/controller`, against a **real etcd**. |
+| Request budgets | `make test-integration` (needs etcd's `/metrics` on the client port) | `rpc_budget_integration_test.go`: every model operation's cost read from the **server's** counters (`grpc_server_started_total`, v2 `etcd_http_received_total`), asserted against a budget — a bulk write turned back into a request-per-key loop fails here while every functional test passes. Use an etcd nothing else talks to. |
+| TUI request profile | `python3 test/e2e/perf.py --bin … [--compare old.json]` | The real binary's per-action request counts (startup, cursor moves and bursts, live idle, a live change, history, a 2000-key directory), for comparing two builds. |
 | End-to-end | `make e2e` | Hermetic: the real binary in tmux against its own dockerised v3, v2, auth and TLS clusters (§15.3). |
 
 ```bash
@@ -956,7 +1074,7 @@ Findings from the July 2026 review (B-1..B-6), the August 2026 deep review
 before they were taken on), a follow-up review of the 0.9.0 safety work
 (B-14..B-16) and of the test/CI round (B-17..B-18), and the November 2026
 end-to-end rounds against real clusters (B-19..B-21), and the gap review,
-hermetic TLS scenario and VPS fault rounds that followed them (B-22..B-26). All are fixed; the limitations below stand. Bugs carry a `B-`
+hermetic TLS scenario and VPS fault rounds that followed them (B-22..B-26), and the December 2026 VPS round on request economy (B-27..B-34). All are fixed; the limitations below stand. Bugs carry a `B-`
 id, limitations an `L-` id; the roadmap references them.
 
 ### Bugs / hazards — all fixed
@@ -992,6 +1110,14 @@ id, limitations an `L-` id; the roadmap references them.
 | B-24 | `controller.go` `saveValue` | *(gap review, confirmed by the blackhole fault scenario)* The editor closes before the write, so a save that failed for any reason other than a conflict — timeout, dropped connection, permission denied — threw away everything the user had typed. Dismissing the error now reopens the editor with the text, and the retry is still a CAS against the original revision. | 2026-11-26 |
 | B-25 | `model.go` `newV3Backend` | *(VPS fault round B, 75 s blackhole)* The v3 client had no gRPC keepalive. When packets silently vanish (partition, dropped NAT entry — no RST) the HTTP/2 connection is never declared dead, every RPC queues behind TCP retransmits that back off for minutes, and the live session stayed red long after the network came back — it did not recover within 40 s. Now `DialKeepAliveTime` 10 s / `DialKeepAliveTimeout` 5 s (pings only while a stream is open — etcd's server refuses idle pings) and a reconnect back-off capped at 5 s instead of gRPC's 120 s. Measured after the fix: live v3 recovers 4 s after a 75 s blackhole, v2 1.5 s, non-live v3 1.3 s. | 2026-11-26 |
 | B-26 | `controller.go` dialog titles | *(VPS round B, 300-character key)* A title wider than its box is clipped, and with a long key the clipped part was the mode ("Edit (multiline)") and the Save/Cancel hint — the editor gave no clue how to leave it. Key paths in the editor, rename and TTL titles are now shortened from the left to 60 characters (`titlePath`), keeping the identifying tail. | 2026-11-26 |
+| B-27 | `model.go` `copyPrefix`, `v2Backend.copyTree` | *(VPS round, 140 ms RTT)* Directory copy and rename wrote one key per request under a single 20 s deadline for the whole tree, so any tree of more than ~140 keys failed half-way with `context deadline exceeded`, leaving a partial copy — reproduced through the UI on v3 (300 keys) and v2 (160). v3 now writes batched transactions (300 keys: 4 requests, 0.7 s) and moves a one-transaction tree atomically; v2 gives each write its own timeout. A move no longer deletes a source that changed after it was read. | 2026-12-08 |
+| B-28 | `model.go` `Import` | *(VPS round)* Import read every key before writing it, and the read itself cost two requests for a missing key: 900 requests and 2 minutes for 300 keys, each existence check racing the write that followed it. Now 3 guarded transactions on v3 (a concurrent create is skipped, never overwritten) and one create per key on v2. Keys that normalize to the same path are written once (a transaction naming a key twice is refused by etcd). | 2026-12-08 |
+| B-29 | `model.go` `renameKey` (v3, v2) | *(VPS round review)* Renaming a key onto itself (`/a` → `/a/`) put the value and then deleted the very same key. Refused now; on v3 the rename is also one guarded transaction instead of put-then-delete. | 2026-12-08 |
+| B-30 | `watch.go` `storeRev`, live mode | *(VPS round)* Every watched pane polled the store revision every 5 s on top of the ping — 15 requests per idle 20 s with two panes. The check now reuses the ping's revision (5 requests). Reusing it naively would have restarted the watch whenever a ping predated a delivered write; only observations at least as new as the watch's own count. | 2026-12-08 |
+| B-31 | `controller.go` details refresh | *(VPS round)* Each cursor move re-read the focused key synchronously: holding an arrow over 20 keys made 20 reads and froze the UI ~3 s over a 140 ms link. A burst now draws a "refreshing…" placeholder (never a cached value) and reads once when the cursor rests; any action key first completes the pending read, since Ctrl+Y and the TTL form use the refreshed node. | 2026-12-08 |
+| B-32 | `model.go` `probe`, `getPair` | *(VPS round, pre-existing)* A user whose role covers only a prefix — `readwrite /app/`, the usual multi-tenant setup — could not start the walker at all: the startup probe reads `/` and treated `permission denied` as a failed connection. Nor could they jump into `/app/`: resolving it read the key `/app`, outside the grant, and gave up on the denial. The probe now takes `permission denied` as "reachable and logged in" (bad or missing credentials fail with other errors), and `get` falls back to probing below a key it may not read. `/` itself still shows its honest permission error. | 2026-12-08 |
+| B-33 | `model.go` `historyByWatch`, `noteRev`; `watch.go` | *(review of this round's changes)* Three regressions in the new code, caught before release. (1) When the cluster had been compacted past the key's live version, the history replay restarted the watch at the compaction point and waited out its 2×timeout (~10 s) for events that could not come; it now gives up at once and the walk answers. (2) A revision observation was stamped when its response was handled, so a ping served at R but handled after the watch delivered R+1 looked fresh and triggered a false "cluster went backwards" restart; observations are now stamped at send time and an earlier-sent one never overwrites a later one. (3) After a genuine backwards restart, the new watch could start from the old cluster's cached revision; it now asks afresh. | 2026-12-08 |
+| B-34 | `model.go` `isBatchTooBig` | *(VPS round 5, server with `--max-request-bytes=65536`)* A transaction past the server's gRPC receive limit (`--max-request-bytes` + 512 KiB) is refused before etcd sees it, as `ResourceExhausted: received message larger than max`. That error was not taken for "batch too big", so a batched import or copy failed outright instead of shrinking. It now shrinks; a single value too big for the server still fails, naming that key (errors of a multi-key batch now say so). | 2026-12-08 |
 
 **B-1 fix** — `setTTL` now delegates the cleanup to `revokeIfOrphaned`, which
 resolves the superseded lease with `TimeToLive(..., WithAttachedKeys())` and
@@ -1028,14 +1154,15 @@ roadmap N-1 (CAS-safe writes via `Txn`/`ModRevision`) is the real fix.
 | L-2 | The v2 backend always dials plain `http://`; the TLS options are v3-only (documented in CONFIGURE.md). |
 | L-3 | v3 keys containing `//` or a trailing `/` are listed at their normalized path; `Get`/`Set` then target the normalized name, so such keys cannot be opened. |
 | L-4 | The `replace google.golang.org/grpc => v1.29.1` pin (needed by the legacy `github.com/coreos/etcd` v2 client, which also drags in the archived `dgrijalva/jwt-go`) holds the whole binary on a June-2020 gRPC. Dropping v2 support is the only clean way out (roadmap F-13). |
-| L-5 | Renames/copies are client-side copy-then-delete loops, not transactions — a failure mid-way leaves a partial target (and, for rename, the intact source). v3 could batch per-key `Txn`s but a whole-tree atomic move doesn't fit in one txn anyway. |
-| L-6 | `fillDetails` issues a live `Ls` per directory-focus and a `Get` (+`TimeToLive` when leased) per key-focus — cursor movement does network round-trips; sluggish on high-latency clusters. |
+| L-5 | A v3 tree of more than one transaction (~128 keys) is copied in several, and a v2 tree one node per request: a failure mid-way leaves a partial target (for a rename, with the source intact). A v3 tree that fits one transaction is copied or moved atomically (§5.7). |
+| L-6 | Each key focus re-reads the key (`Get`, plus `TimeToLive` when leased) synchronously on the UI thread. A cursor burst costs only its first and last read (`onFocus`), but a single move on a slow link still waits one round trip. |
 | L-7 | OSC52 clipboard fallback refuses payloads > 10 kB (`ErrTooLarge`) rather than truncating. |
 | ~~L-8~~ | ~~No live refresh~~ — lifted by F-1 (§15.1); live mode is opt-in. |
 | L-9 | Only the value editor and revision restore are compare-and-swap (N-1, §15.2). `setTTL` re-reads immediately before writing (B-7) but is still last-write-wins, as are the copy-then-delete loops of L-5. |
 | L-10 | Live refresh is opt-in (`Ctrl+L` / `-live`); without it a listing changes only after an in-app action. The watch covers the directory's whole subtree, so a change deep below a busy prefix still costs a (coalesced, ≤ 1 per 500 ms) re-list of the level on screen. |
 | L-11 | Time travel (`Ctrl+G`) needs v3 and reaches only back to the compaction point. The v2 store keeps no past revisions, so `Ctrl+G` refuses there rather than presenting current data as history. |
 | L-12 | Undo snapshots cover recursive *directory* deletes only (a single key is recoverable from its own revision history on v3). They are written unencrypted, exactly like an export, and are never pruned automatically — `Ctrl+U` deletes them. |
+| L-13 | A v3 directory move guards its delete with `ModRevision(prefix) < readRev+1`, which catches keys written under the source after the copy read it but not keys deleted then (etcd compares only keys that still exist): such a key reappears under the new path. Catching deletes needs a per-key compare, which counts against `--max-txn-ops` and only fits small trees. |
 
 ---
 
@@ -1427,6 +1554,7 @@ CI runs it as the `e2e` job. Scenario groups:
 | rounds 1–3 | live create/update/delete/nested changes and cursor stability, toggling, dual panes, time travel, TTL/lease expiry, odd key names, every conflict-dialog path (huge, binary, protected), refreshes under an open dialog/editor, resize, disconnect, a paused server, a recreated cluster, compaction, auth token expiry, revoked permissions, write storms |
 | gaps (`g-*`) | quick search under live refresh, the TTL dialog, create/rename/duplicate/delete from the UI, directory delete + undo snapshot restore, live from the config file, rapid navigation, v2 directory TTL, journal, history restore, a 3000-key directory, TLS/mTLS (good, untrusted CA, no client cert, skip-verify), F6 between live panes |
 | faults (`f-*`, `EW_FAULTS=1`, root) | netem injected into the cluster container's namespace: 600 ms RTT, 30 % loss, a 100 % blackhole (no RST) during a save and at startup, and a link flapping every second |
+| request economy (`vps-*`) | a 300-key (v3) / 160-key (v2) directory duplicated and renamed through the UI and checked key-for-key (B-27), a held-arrow cursor burst landing on the right key with its real value (B-31) |
 | outages (`b-*`; the network ones need `EW_FAULTS=1`) | a 75 s blackhole with writes landing meanwhile (live v3/v2 and non-live), the watch's resume point compacted away during an outage, RTT above the operation timeout (the `(cached)` marker and red header must both clear afterwards), SIGTERM, 300-character and 40-level-deep keys, a watched directory replaced by a key of the same name |
 
 B-19..B-26 were found this way or by the gap review that wrote the `g-*`

@@ -1,13 +1,19 @@
 # Etcd-walker — Roadmap
 
-Prioritized backlog, last revised 2026-11-27. Bug ids (`B-*`) and limitation
+Prioritized backlog, last revised 2026-12-08. Bug ids (`B-*`) and limitation
 ids (`L-*`) refer to [DESIGN.md §12](DESIGN.md); feature ids (`F-*`, `N-*`)
 are referenced back from there and from §13. Nothing here is scheduled — it
 is an ordered menu.
 
-The current version is **0.11.1**: build/CI improvements and the
-documentation split into README / docs/CONFIGURE.md / docs/DESIGN.md over
-0.11.0, which brought live refresh (F-1), conflict-safe saves
+The current version is **0.11.3**: `make all` builds the whole release
+hermetically in a pinned, network-less docker builder, reproducibly
+(rebuilds are byte-identical), and the release gains a Windows NSIS installer and a
+FreeBSD arm64 binary (DESIGN §10). Before it, 0.11.2 was the request-economy round against a
+remote cluster — batched import/copy/rename transactions, one-watch history
+replay, no redundant revision polls or per-key reads during cursor bursts,
+support for prefix-scoped roles — and its fixes (B-27..B-34, DESIGN §5.7).
+Before it, 0.11.1 brought build/CI improvements and the documentation split
+into README / docs/CONFIGURE.md / docs/DESIGN.md over 0.11.0, which brought live refresh (F-1), conflict-safe saves
 (N-1) and the single-sourced version with `-version` (F-3), plus the fixes
 from the end-to-end rounds (B-19..B-26). Before it, 0.10.1 was a
 documentation-accuracy pass over the 0.10.0 feature round. 0.10.0 added time-travel browsing (F-19), undo

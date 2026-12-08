@@ -74,6 +74,10 @@ func (r *recordingBackend) export(dir string, rev int64) (map[string]string, err
 	r.note("export", dir, rev)
 	return nil, nil
 }
+func (r *recordingBackend) importItems(items []kvPair, overwrite bool) (int, int, error) {
+	r.note("importItems", items, overwrite)
+	return len(items), 0, nil
+}
 
 // Model's public methods are one-line delegations. Nothing else tests them,
 // because the suites drive the backends directly — which means a transposed

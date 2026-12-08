@@ -2,7 +2,7 @@
 # which cross-compiles the static Go binary first and passes it in:
 #
 #   rpmbuild -bb --target <arch> \
-#     --define "ew_version 0.11.1" --define "ew_binary /path/to/etcd-walker" \
+#     --define "ew_version 0.11.3" --define "ew_binary /path/to/etcd-walker" \
 #     --define "ew_license /path/to/LICENSE" packaging/rpm/etcd-walker.spec
 #
 # Nothing is compiled here, so the same spec packages any target arch from
@@ -14,6 +14,13 @@
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 %global _build_id_links none
+# Reproducible: with SOURCE_DATE_EPOCH set (`make all` sets the last commit's
+# time) the build time and file mtimes come from it, and the build host is
+# fixed, so rebuilding a commit gives the same bytes. Without it rpmbuild
+# behaves as usual.
+%global use_source_date_epoch_as_buildtime 1
+%global clamp_mtime_to_source_date_epoch 1
+%global _buildhost etcd-walker-builder
 
 Name:           etcd-walker
 Version:        %{ew_version}

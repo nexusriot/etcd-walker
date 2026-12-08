@@ -18,10 +18,17 @@
 #   rpm-x86_64 rpm-i686 rpm-aarch64 rpm-armv7hl ->  build/<pkg>.rpm
 # FreeBSD packages (pkg(8) format, written by packaging/freebsd/mkpkg.py):
 #   freebsd-pkg-amd64  freebsd-pkg-arm64        ->  build/<pkg>.pkg
+# Windows installer (NSIS, packaging/windows/etcd-walker.nsi):
+#   windows-installer                          ->  build/<app>-<ver>-windows-amd64-setup.exe
 #
-# `make all` builds every binary into dist/ and every package into build/,
-# then copies the packages next to the binaries and writes dist/SHA256SUMS,
-# so dist/ is the complete release (`cd dist && sha256sum -c SHA256SUMS`).
+# `make all` is the release build, run HERMETICALLY: it builds the builder
+# image (packaging/docker/Dockerfile — pinned Go toolchain, pinned packaging
+# tools, Go modules baked in) and runs `make release` inside it with no
+# network. Only docker is needed on the host.
+# `make release` is the same build with the host's own tools: every binary
+# into dist/, every package into build/, then the packages are copied next to
+# the binaries and dist/SHA256SUMS is written, so dist/ is the complete
+# release (`cd dist && sha256sum -c SHA256SUMS`).
 #
 # Override version:   make debs VERSION=0.0.40
 
@@ -40,6 +47,19 @@ LDFLAGS    ?= -s -w
 GO_LDFLAGS := $(LDFLAGS) -X $(VERSION_PKG).Version=$(VERSION)
 BUILD_DIR  := build
 DIST_DIR   := dist
+# Windows version resources need four numbers: 0.12.0-rc1 -> 0.12.0.0.
+WIN_VERSION = $(shell echo '$(VERSION)' | sed 's/[-+~].*//' | awk -F. '{printf "%d.%d.%d.%d", $$1, $$2, $$3, $$4}')
+
+# Hermetic builder (`make all`). The tag follows the Dockerfile's content and
+# go.mod/go.sum, so a change to any of them builds a fresh image and an
+# unchanged tree reuses it.
+DOCKER        ?= docker
+BUILDER_REPO  ?= etcd-walker-builder
+BUILDER_TAG    = $(shell cat packaging/docker/Dockerfile go.mod go.sum | sha256sum | cut -c1-12)
+BUILDER_IMAGE  = $(BUILDER_REPO):$(BUILDER_TAG)
+# The Go build cache survives between runs here (content-addressed, so it
+# cannot leak stale results); `make clean` drops it with the rest of build/.
+BUILDER_CACHE := $(BUILD_DIR)/.builder-cache
 
 # go_build: $(1)=GOOS $(2)=GOARCH $(3)=output-name $(4)=CGO_ENABLED $(5)=GOARM(optional)
 define go_build
@@ -84,6 +104,23 @@ define build_rpm
 	@echo ">> $(BUILD_DIR)/$(APP)-$(RPM_VERSION)-1.$(1).rpm"
 endef
 
+# build_windows_installer: $(1)=GOARCH (amd64)
+define build_windows_installer
+	@command -v makensis >/dev/null 2>&1 || { echo "ERROR: makensis not found (install 'nsis', or use 'make all')"; exit 1; }
+	@rm -rf "$(BUILD_DIR)/windows-$(1)"
+	@mkdir -p "$(BUILD_DIR)/windows-$(1)"
+	CGO_ENABLED=0 GOOS=windows GOARCH=$(1) \
+		$(GO) build -trimpath -ldflags "$(GO_LDFLAGS)" -o "$(BUILD_DIR)/windows-$(1)/$(APP).exe" $(PKG)
+	makensis -V2 -INPUTCHARSET UTF8 \
+		-DVERSION="$(VERSION)" -DVIVERSION="$(WIN_VERSION)" \
+		-DBINARY="$(CURDIR)/$(BUILD_DIR)/windows-$(1)/$(APP).exe" \
+		-DLICENSE="$(CURDIR)/LICENSE" \
+		-DOUTFILE="$(CURDIR)/$(BUILD_DIR)/$(APP)-$(VERSION)-windows-$(1)-setup.exe" \
+		packaging/windows/$(APP).nsi
+	@rm -rf "$(BUILD_DIR)/windows-$(1)"
+	@echo ">> $(BUILD_DIR)/$(APP)-$(VERSION)-windows-$(1)-setup.exe"
+endef
+
 # build_freebsd_pkg: $(1)=GOARCH (amd64 | arm64)
 define build_freebsd_pkg
 	@command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found"; exit 1; }
@@ -101,14 +138,18 @@ endef
 .PHONY: help
 help:
 	@echo "etcd-walker build targets (VERSION=$(VERSION)):"
-	@echo "  make all                - bins + packages + checksums: the full release in $(DIST_DIR)/"
+	@echo "  make all                - the full release in $(DIST_DIR)/, built hermetically in docker"
+	@echo "  make release            - the same with the host's own tools (go, dpkg, rpm, nsis, python3)"
+	@echo "  make builder-image      - just build the hermetic builder image ($(BUILDER_REPO))"
+	@echo "  make builder-shell      - a shell inside the builder, tree mounted at /src"
 	@echo "  make bins               - all binary build types into $(DIST_DIR)/"
-	@echo "  make packages           - debs + rpms + freebsd-pkgs"
+	@echo "  make packages           - debs + rpms + freebsd-pkgs + windows-installer"
 	@echo "  make checksums          - copy packages into $(DIST_DIR)/ + write $(DIST_DIR)/SHA256SUMS"
 	@echo "  make x86_64             - linux/amd64 (default toolchain)"
 	@echo "  make x86_64-static      - linux/amd64 fully static (CGO off)"
 	@echo "  make linux-i686         - linux/386 (32-bit x86, static)"
 	@echo "  make freebsd-x86_64     - freebsd/amd64 static"
+	@echo "  make freebsd-arm64      - freebsd/arm64 static"
 	@echo "  make uconsole           - linux/arm64 (ClockworkPi uConsole CM4)"
 	@echo "  make pizero2w           - linux/arm64 (Pi Zero 2 W, 64-bit OS)"
 	@echo "  make pizero2w-armhf     - linux/arm v7 (Pi Zero 2 W, 32-bit OS)"
@@ -116,6 +157,7 @@ help:
 	@echo "  make debs               - deb-amd64 + deb-i386 + deb-arm64 + deb-armhf"
 	@echo "  make rpms               - rpm-x86_64 + rpm-i686 + rpm-aarch64 + rpm-armv7hl"
 	@echo "  make freebsd-pkgs       - freebsd-pkg-amd64 + freebsd-pkg-arm64 (pkg add-able)"
+	@echo "  make windows-installer  - NSIS setup.exe for windows/amd64"
 	@echo "  make test | test-race | cover | vet | fmt | tidy | clean"
 	@echo "  make test-integration   - needs a reachable etcd (see the target)"
 	@echo "  make e2e                - hermetic e2e: own etcd v2/v3/auth/TLS via compose"
@@ -174,8 +216,46 @@ run:
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR) $(APP)
 
-.PHONY: all bins packages checksums
-all: bins packages
+.PHONY: all release bins packages checksums builder-image builder-shell
+
+# Inside the builder `make all` is simply the release; outside it goes
+# through docker. EW_IN_BUILDER is set by the builder image.
+ifeq ($(EW_IN_BUILDER),1)
+all: release
+else
+# --network none: the image already holds every module (GOPROXY=off), so a
+# build that tried to fetch anything fails instead of silently depending on
+# the network. Runs as the invoking user so dist/ and build/ stay theirs.
+# The commit time is the packages' timestamp (SOURCE_DATE_EPOCH), not now.
+all: builder-image
+	@mkdir -p $(BUILDER_CACHE)
+	$(DOCKER) run --rm --network none --hostname etcd-walker-builder \
+		--user "$$(id -u):$$(id -g)" \
+		-e HOME=/tmp -e GOCACHE=/src/$(BUILDER_CACHE) \
+		-e SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct 2>/dev/null || date +%s)" \
+		-v "$(CURDIR)":/src -w /src \
+		$(BUILDER_IMAGE) \
+		make --no-print-directory release VERSION="$(VERSION)"
+endif
+
+# The context is only the Dockerfile plus go.mod/go.sum (streamed as a tar),
+# so nothing else of the working tree can end up in the image.
+builder-image:
+	@command -v $(DOCKER) >/dev/null 2>&1 || { echo "ERROR: docker not found ('make release' builds with host tools)"; exit 1; }
+	@if $(DOCKER) image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
+		echo ">> builder $(BUILDER_IMAGE) (cached)"; \
+	else \
+		tar -cf - packaging/docker/Dockerfile go.mod go.sum | \
+			$(DOCKER) build -t $(BUILDER_IMAGE) -f packaging/docker/Dockerfile - && \
+		echo ">> builder $(BUILDER_IMAGE)"; \
+	fi
+
+builder-shell: builder-image
+	$(DOCKER) run --rm -it --network none --user "$$(id -u):$$(id -g)" \
+		-e HOME=/tmp -e GOCACHE=/src/$(BUILDER_CACHE) \
+		-v "$(CURDIR)":/src -w /src $(BUILDER_IMAGE) bash
+
+release: bins packages
 	@$(MAKE) --no-print-directory checksums
 
 # checksums: gather this VERSION's packages into dist/ and write SHA256SUMS
@@ -186,7 +266,8 @@ RELEASE_GLOBS = $(APP)-$(VERSION)-* $(APP)_$(VERSION)_*.deb $(APP)-$(RPM_VERSION
 checksums:
 	@mkdir -p $(DIST_DIR)
 	@for f in $(BUILD_DIR)/$(APP)_$(VERSION)_*.deb $(BUILD_DIR)/$(APP)-$(RPM_VERSION)-1.*.rpm \
-	          $(BUILD_DIR)/$(APP)-$(VERSION)-freebsd-*.pkg; do \
+	          $(BUILD_DIR)/$(APP)-$(VERSION)-freebsd-*.pkg \
+	          $(BUILD_DIR)/$(APP)-$(VERSION)-windows-*-setup.exe; do \
 		if [ -f "$$f" ]; then cp -p "$$f" $(DIST_DIR)/; fi; \
 	done
 	@cd $(DIST_DIR) && files=$$(ls -1 $(RELEASE_GLOBS) 2>/dev/null | LC_ALL=C sort -u); \
@@ -196,9 +277,9 @@ checksums:
 		mv SHA256SUMS.tmp SHA256SUMS
 	@echo ">> $(DIST_DIR)/SHA256SUMS ($$(wc -l < $(DIST_DIR)/SHA256SUMS) files)"
 
-bins: x86_64 x86_64-static linux-i686 freebsd-x86_64 uconsole pizero2w pizero2w-armhf darwin windows
+bins: x86_64 x86_64-static linux-i686 freebsd-x86_64 freebsd-arm64 uconsole pizero2w pizero2w-armhf darwin windows
 
-packages: debs rpms freebsd-pkgs
+packages: debs rpms freebsd-pkgs windows-installer
 
 .PHONY: x86_64
 x86_64:
@@ -220,6 +301,10 @@ linux-i686:
 .PHONY: freebsd-x86_64
 freebsd-x86_64:
 	$(call go_build,freebsd,amd64,$(APP)-$(VERSION)-freebsd-amd64,0)
+
+.PHONY: freebsd-arm64
+freebsd-arm64:
+	$(call go_build,freebsd,arm64,$(APP)-$(VERSION)-freebsd-arm64,0)
 
 .PHONY: uconsole
 uconsole:
@@ -292,3 +377,7 @@ freebsd-pkg-amd64:
 .PHONY: freebsd-pkg-arm64
 freebsd-pkg-arm64:
 	$(call build_freebsd_pkg,arm64)
+
+.PHONY: windows-installer
+windows-installer:
+	$(call build_windows_installer,amd64)

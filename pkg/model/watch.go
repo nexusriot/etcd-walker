@@ -100,11 +100,28 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // storeRev is revision() made safe for a backend without a KV client (unit
 // tests that only exercise the watcher).
-func (b *v3Backend) storeRev() (int64, error) {
+//
+// A store revision observed no earlier than `after` and recently (within two
+// check periods, so a ping landing a hair after the check still counts) —
+// typically by the live mode's ping, whose response carries it — is reused
+// instead of asking again: every watched pane used to poll on top of the
+// ping, tripling an idle session's requests. Only an observation at least as
+// new as what the watch itself last saw counts, or a write the watch already
+// delivered would make the cluster look like it went backwards. It returns
+// the revision and when it was observed.
+func (b *v3Backend) storeRev(after time.Time) (int64, time.Time, error) {
 	if b.cli == nil {
-		return 0, errors.New("no KV client")
+		return 0, time.Time{}, errors.New("no KV client")
 	}
-	return b.revision()
+	if rev, at := b.lastRev(); !at.IsZero() && !at.Before(after) && time.Since(at) < 2*watchCheck {
+		return rev, at, nil
+	}
+	rev, err := b.revision()
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	_, at := b.lastRev()
+	return rev, at, nil
 }
 
 func (b *v3Backend) watch(ctx context.Context, dir string) <-chan WatchEvent {
@@ -122,12 +139,15 @@ func (b *v3Backend) watch(ctx context.Context, dir string) <-chan WatchEvent {
 		// seen is the highest store revision this watch knows the cluster
 		// reached. The periodic check below compares the cluster against it.
 		var seen int64
+		var seenAt, restartedAt time.Time
 		for ctx.Err() == nil {
 			opts := []clientv3.OpOption{clientv3.WithPrefix()}
 			if next > 0 {
 				opts = append(opts, clientv3.WithRev(next))
-			} else if cur, err := b.storeRev(); err == nil {
-				seen = cur
+			} else if cur, at, err := b.storeRev(restartedAt); err == nil {
+				// Any recent observation will do as a starting point: one a
+				// little behind only makes the first check less strict.
+				seen, seenAt = cur, at
 			}
 			// WithRequireLeader: a member cut off from its cluster cancels the
 			// watch instead of silently serving no events forever.
@@ -150,8 +170,10 @@ func (b *v3Backend) watch(ctx context.Context, dir string) <-chan WatchEvent {
 					// a long time — so the watch goes silent while looking
 					// perfectly healthy. Found by e2e round 2. Detect it and
 					// start over from the cluster's present.
-					if cur, err := b.storeRev(); err == nil && seen > 0 && cur < seen {
-						next, seen = 0, 0
+					if cur, _, err := b.storeRev(seenAt); err == nil && seen > 0 && cur < seen {
+						// The restart must not reuse an observation from
+						// before it: that may be the old cluster's.
+						next, seen, restartedAt = 0, 0, time.Now()
 						restart = true
 						if !sendEvent(ctx, out, WatchEvent{}) {
 							check.Stop()
@@ -185,7 +207,7 @@ func (b *v3Backend) watch(ctx context.Context, dir string) <-chan WatchEvent {
 						break recv
 					}
 					if r := resp.Header.GetRevision(); r > seen {
-						seen = r
+						seen, seenAt = r, time.Now()
 					}
 					if len(resp.Events) == 0 {
 						continue // progress notification / created ack
