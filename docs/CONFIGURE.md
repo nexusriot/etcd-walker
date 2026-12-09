@@ -217,8 +217,12 @@ TLS handshake is reported with its real cause (for example
 | `Ctrl+A`        | Session journal — review / export as etcdctl |
 | `Ctrl+P`        | Copy current path to clipboard               |
 | `Ctrl+Y`        | Copy current key value to clipboard          |
-| `Ctrl+H`        | Hotkey help (`↓`/`↑`, `PgDn`/`PgUp`, `Home`/`End`; `Esc` or `q` closes) |
+| `Ctrl+H`        | Hotkey help (`↓`/`↑`, `PgDn`/`PgUp`, `Home`/`End`; `Esc`, `Enter`, `q` or `Ctrl+H` closes) |
 | `Ctrl+Q`        | Quit                                         |
+
+In the value editor: `Ctrl+S` saves (refused if the key changed on the server
+meanwhile, see conflict-safe saves below), `Esc` cancels, `Ctrl+Q` cancels and
+quits.
 
 ---
 
@@ -227,8 +231,9 @@ TLS handshake is reported with its real cause (for example
 **Browsing**
 
 - File-explorer navigation; underscore-prefixed (hidden) keys are shown in
-  yellow. v3 listings are keys-only — values are fetched when a key gets the
-  focus — so huge trees stay light to browse.
+  yellow. v3 listings are keys-only — a key's value is fetched when the cursor
+  rests on it (holding an arrow key reads only where it starts and stops) —
+  so huge trees stay light to browse.
 - Details pane: size, line count, SHA-256, live TTL, create/mod revision and
   version (v3), pretty-printed JSON, and an xxd-style hex preview for binary
   values. If the on-focus re-read fails, the pane says so and the row is

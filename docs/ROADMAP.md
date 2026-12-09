@@ -1,6 +1,6 @@
 # Etcd-walker — Roadmap
 
-Prioritized backlog, last revised 2026-12-08. Bug ids (`B-*`) and limitation
+Prioritized backlog, last revised 2026-12-09. Bug ids (`B-*`) and limitation
 ids (`L-*`) refer to [DESIGN.md §12](DESIGN.md); feature ids (`F-*`, `N-*`)
 are referenced back from there and from §13. Nothing here is scheduled — it
 is an ordered menu.
@@ -20,7 +20,7 @@ documentation-accuracy pass over the 0.10.0 feature round. 0.10.0 added time-tra
 snapshots for recursive deletes (N-25) and the two-pane layout (F-20),
 described in [DESIGN.md §14](DESIGN.md). 0.9.0 carried the safety work
 (F-4, F-5, N-6, N-11, N-14, N-21) and every fix from the B-1..B-18 rounds.
-Note that the last tag is 0.9.0, so 0.10.x and 0.11.x are unreleased so far.
+The last tag is 0.11.0 (2026-11-27), so 0.11.1–0.11.3 are unreleased so far.
 
 **2026-11-26** shipped F-3 (single-sourced version + `-version`), F-1 (live
 refresh) and N-1 (conflict-safe saves), described in DESIGN §9.3 and §15,
@@ -29,6 +29,10 @@ auth-enabled and mTLS clusters. Three rounds of it found B-19..B-21, and the
 gap review and fault-injection rounds that followed found B-22..B-26 (DESIGN
 §12), all fixed. F-1 also delivers the visible half of N-4: in live mode the header
 shows when the cluster stops answering, and watches restart on recovery.
+
+**2026-12-08** the request-economy round against a remote cluster (140 ms RTT)
+and its review found B-27..B-34 (DESIGN §12), all fixed, with before/after
+request counts in DESIGN §5.7. B-31 delivers most of N-5.
 
 ## 0. Open findings — all cleared
 
@@ -84,7 +88,7 @@ which also turned up two defects of their own: undo snapshots corrupted
 non-UTF-8 values through `encoding/json` (fixed with a base64 side map), and
 `NewView` rooted an empty layout so the running app started with no focus and
 every list binding dead (fixed and pinned by a view test). F-3 and N-1 followed
-on 2026-11-26 (below).
+on 2026-11-26 (above).
 
 ## 1. Quick wins
 
@@ -126,7 +130,7 @@ on 2026-11-26 (below).
 | N-2 | **User-level config discovery** | `config.DefaultPath` is only `/etc/etcd-walker/config.json`, so a non-root user needs `-config` every run. Search `$ETCD_WALKER_CONFIG` → `$XDG_CONFIG_HOME/etcd-walker/config.json` → `~/.config/…` → `/etc/…`. Pairs with F-11. |
 | N-3 | **Credential hygiene** | `-password` is world-readable in `ps`. Add `-password-file`, an env var, and an interactive prompt when a username is set but no password is. |
 | N-4 | **Connection state + reconnect** — *partly delivered by F-1: live mode shows health and restarts watches on recovery; the startup-dial and non-live parts remain* | The model dials inside `NewController` before any UI exists (unreachable host = blank terminal for the timeout), and there is no reconnect: if etcd goes away every op errors while the header still reads healthy. (Was the prerequisite for F-1, which shipped with its own health check.) |
-| N-5 | **Throttle the details refetch** | `fillDetails` issues a `Get` per cursor move (L-6); holding ↓ through a 500-key dir is 500 round trips. Debounce on cursor rest or cache by `ModRev`. |
+| N-5 | **Throttle the details refetch** — *mostly delivered by B-31 in 0.11.2: a cursor burst draws a placeholder and reads once when the cursor rests* | `fillDetails` issued a `Get` per cursor move (L-6); holding ↓ through a 500-key dir was 500 round trips. What remains: a single move on a slow link still waits one round trip; caching by `ModRev` would remove even that. |
 | ~~N-6~~ | **Session journal / copy-as-etcdctl** — shipped in 0.9.0 | Record every mutation and export it as an `etcdctl` script. Composes with F-4: browse read-only, emit the script, run it elsewhere. *Shipped as the `Ctrl+A` journal (whole script to file or clipboard); the proposed per-key "copy as etcdctl put" keystroke was not built — the journal covers the use case and the single-key variant is still open if wanted.* |
 | N-7 | **Prefix stats ("du" for etcd)** | Key count and total value bytes per child prefix + largest keys. Nothing in the TUI shows where the db size went. Better after F-9. |
 | N-8 | **Sort & live filter** | `orderedEntries` is hardcoded dirs-then-files-alpha; add sort by mod-revision/size/TTL and a filter that *hides* non-matching rows (today's search only moves the cursor). |
@@ -150,9 +154,9 @@ Ideas the deep review turned up, roughly by value-per-effort.
 
 | Id | Feature | Version |
 |----|---------|---------|
-| F-1 | **Live refresh** — `Ctrl+L`/`-live`: each live pane watches its directory and re-lists on change, cursor kept on its entry, bursts coalesced to ≤2 refreshes/s, `● LIVE` / `⚠ LIVE` health in the header, watches restarted after outages and cluster recreation. DESIGN §15.1. | unreleased |
-| N-1 | **Conflict-safe saves** — the editor saves via `Txn`/`prevIndex` CAS on the revision it opened; on conflict: diff / overwrite (still CAS) / reload / keep editing, or recreate / discard for a deleted key. Restores are CAS too. DESIGN §15.2. | unreleased |
-| F-3 | **Single-sourced version** — `pkg/version`, `-version` with commit/toolchain/platform. DESIGN §9.3. | unreleased |
+| F-1 | **Live refresh** — `Ctrl+L`/`-live`: each live pane watches its directory and re-lists on change, cursor kept on its entry, bursts coalesced to ≤2 refreshes/s, `● LIVE` / `⚠ LIVE` health in the header, watches restarted after outages and cluster recreation. DESIGN §15.1. | 0.11.0 |
+| N-1 | **Conflict-safe saves** — the editor saves via `Txn`/`prevIndex` CAS on the revision it opened; on conflict: diff / overwrite (still CAS) / reload / keep editing, or recreate / discard for a deleted key. Restores are CAS too. DESIGN §15.2. | 0.11.0 |
+| F-3 | **Single-sourced version** — `pkg/version`, `-version` with commit/toolchain/platform. DESIGN §9.3. | 0.11.0 |
 | F-19 | **Time travel** — `Ctrl+G` pins a pane to a past etcd revision; every read (listing, details, find, export) carries it, mutations are refused, and compaction is reported rather than shown as an empty tree. Absolute, relative (`-N`) or empty for live. DESIGN §14.1. | 0.10.0 |
 | N-25 | **Undo snapshots** — a recursive directory delete exports the subtree to `$XDG_STATE_HOME/etcd-walker/snapshots` first; `Ctrl+U` restores or discards. A snapshot that cannot be written cancels the delete (`-no-snapshot` opts out); binary values survive byte for byte. DESIGN §14.2. | 0.10.0 |
 | F-20 | **Two panes** — `Ctrl+B`/`-dual`, `Tab` to switch, `F5`/`F6` to copy or move into the other pane. Each pane keeps its own directory, cursor and revision. DESIGN §14.3. | 0.10.0 |
@@ -163,7 +167,7 @@ Ideas the deep review turned up, roughly by value-per-effort.
 | N-6 | **Session journal** — `Ctrl+A`: every mutation recorded by a decorator around `modelAPI` (exact args, only on success), exportable as an etcdctl script or to the clipboard. Unreproducible ops are comments, never plausible-but-wrong commands. DESIGN §13.4. | 0.9.0 |
 | N-21 | **Dry-run** — `-dry-run` / `"dry_run"`. Falls out of the journal decorator: record and skip. DESIGN §13.4. | 0.9.0 |
 | F-2 | **Auth label everywhere** — the feature half of B-2: `authLabelOf` runs in every arm of `NewModel`, so `auto` and `v2` sessions show a real `ON`/`OFF` instead of `?`. DESIGN §5.1. | 0.9.0 |
-| F-7 | **Revision history viewer (v3)** — `Ctrl+V`: revision picker (`Get`+`WithRev` walk, compaction-aware), detail view, LCS line-diff vs current, restore via `SetKeepTTL` (lease/TTL preserved). DESIGN §5.6/§7.5. | 0.8.0 |
+| F-7 | **Revision history viewer (v3)** — `Ctrl+V`: revision picker (compaction-aware; since 0.11.2 replayed through one watch, with the `Get`+`WithRev` walk as the fallback), detail view, LCS line-diff vs current, restore via `SetKeepTTL` (lease/TTL preserved). DESIGN §5.6/§7.5. | 0.8.0 |
 
 ## Non-goals (for now)
 

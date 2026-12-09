@@ -222,7 +222,7 @@ func (c *Controller) onFocus(mapKey string) {
 	now := time.Now()
 	val, ok := c.currentNodes[mapKey]
 	if !ok || val.node.IsDir || c.queue == nil || now.Sub(c.lastFocus) >= focusBurstWindow {
-		c.fillDetails(mapKey) // directories cost no read at all
+		c.fillDetails(mapKey) // directories: no value to fetch, drawn at once
 		c.lastFocus = time.Now()
 		return
 	}

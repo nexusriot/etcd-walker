@@ -10,6 +10,9 @@
 #   etcd-auth  etcd 3.5; the harness enables auth (root/rootpw, ro/ropw) and the
 #              5 s simple-token TTL exercises token expiry
 #   etcd-tls   etcd 3.5 over HTTPS with client-certificate auth (mTLS)
+#   etcd-limits  etcd 3.5 with --max-txn-ops=16 and --max-request-bytes=64 KiB,
+#              far below the defaults the walker's batches are sized for
+#              (profile "integration": only integration.sh starts it)
 #
 # The 3.5 clusters run with --unsafe-no-fsync. On CI runners an fsync of the
 # WAL can stall for seconds, and a stalled etcd turned unrelated scenarios red
@@ -91,4 +94,22 @@ services:
       <<: *health
       test: ["CMD", "etcdctl", "--endpoints=https://127.0.0.1:2379", "--cacert=/certs/ca.crt",
              "--cert=/certs/client.crt", "--key=/certs/client.key", "endpoint", "health"]
+    mem_limit: 512m
+
+  etcd-limits:
+    profiles: ["integration"]
+    image: quay.io/coreos/etcd:v3.5.21
+    command:
+      - etcd
+      - --name=limits
+      - --data-dir=/etcd-data
+      - --unsafe-no-fsync
+      - --max-txn-ops=16
+      - --max-request-bytes=65536
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://127.0.0.1:${EW_LIMITS_PORT:-52479}
+    ports: ["127.0.0.1:${EW_LIMITS_PORT:-52479}:2379"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "etcdctl", "endpoint", "health"]
     mem_limit: 512m

@@ -159,7 +159,8 @@ help:
 	@echo "  make freebsd-pkgs       - freebsd-pkg-amd64 + freebsd-pkg-arm64 (pkg add-able)"
 	@echo "  make windows-installer  - NSIS setup.exe for windows/amd64"
 	@echo "  make test | test-race | cover | vet | fmt | tidy | clean"
-	@echo "  make test-integration   - needs a reachable etcd (see the target)"
+	@echo "  make test-integration   - Go integration suite; own etcd via compose unless ETCD_WALKER_TEST_ENDPOINT is set"
+	@echo "  make test-integration-compose - the same, always on its own compose clusters"
 	@echo "  make e2e                - hermetic e2e: own etcd v2/v3/auth/TLS via compose"
 	@echo "  make e2e-bin            - just the binary the e2e suite drives"
 
@@ -183,11 +184,23 @@ test:
 test-race:
 	$(GO) test -race -count=1 ./...
 
-.PHONY: test-integration
-# Runs the `integration`-tagged suite against a real etcd. Point it elsewhere
-# with ETCD_WALKER_TEST_ENDPOINT / _USER / _PASSWORD.
+.PHONY: test-integration test-integration-compose
+# Runs the `integration`-tagged suite against real etcd. With
+# ETCD_WALKER_TEST_ENDPOINT set (CI does) it uses that cluster (_USER /
+# _PASSWORD / _V2_ENDPOINT / _SCOPED_* as the tests document); without it,
+# it is test-integration-compose: own clusters via docker compose.
+ifneq ($(ETCD_WALKER_TEST_ENDPOINT),)
 test-integration:
 	$(GO) test ./... -tags=integration -run Integration -count=1 -v
+else
+test-integration: test-integration-compose
+endif
+
+# Hermetic: etcd v3 + v2 + auth (prefix-scoped and one-key users) + a cluster
+# with lowered --max-txn-ops/--max-request-bytes, from test/e2e's compose file
+# on free loopback ports, torn down afterwards. Extra go test flags: IT="-run X".
+test-integration-compose:
+	test/e2e/integration.sh $(IT)
 
 .PHONY: e2e-bin
 # Builds the binary the tmux-driven end-to-end suite runs (test/e2e/e2e.py).

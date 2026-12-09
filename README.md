@@ -21,8 +21,9 @@ or v3 (gRPC), with authentication and TLS.
 
 ### Install
 
-Pre-built binaries, `.deb` / `.rpm` / FreeBSD packages and a Windows
-installer: [latest release](https://github.com/nexusriot/etcd-walker/releases/latest).
+Pre-built binaries (Linux, macOS, FreeBSD, Windows) and `.deb` / `.rpm` /
+FreeBSD packages: [latest release](https://github.com/nexusriot/etcd-walker/releases/latest).
+Releases from 0.11.3 on also carry a Windows installer.
 Or build from source:
 
 ```bash

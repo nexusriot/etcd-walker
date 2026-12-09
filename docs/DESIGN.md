@@ -42,8 +42,8 @@ Internally the program follows a classic **MVC** decomposition:
   and refreshes the view.
 
 Cross-cutting concerns live in small support packages: configuration
-loading (`pkg/config`) and clipboard / OSC52 handling
-(`pkg/util/clip`).
+loading (`pkg/config`), the single-sourced version (`pkg/version`) and
+clipboard / OSC52 handling (`pkg/util/clip`).
 
 ---
 
@@ -71,6 +71,8 @@ etcd-walker/
 │   │   ├── integration_live_test.go `integration`: CAS/Watch/Ping on v3 and v2
 │   │   ├── batching_test.go    request counts + corner cases of batched writes (§5.7)
 │   │   ├── rpc_budget_integration_test.go `integration`: per-op cost from server metrics
+│   │   ├── corner_integration_test.go `integration`: odd keys, big values, batch limits
+│   │   ├── scoped_auth_integration_test.go `integration`: prefix-scoped and one-key users
 │   │   └── helpers_test.go
 │   ├── controller/          UI state + keybindings + business glue
 │   │   ├── controller.go
@@ -105,7 +107,9 @@ etcd-walker/
 │       └── clip_test.go
 │
 ├── test/e2e/                tmux-driven end-to-end suite + docker compose (§15.3),
-│                            perf.py: per-action request profile of the TUI (§10a)
+│                            perf.py: per-action request profile of the TUI (§10a),
+│                            integration.sh: the Go integration suite on its own
+│                            compose clusters (`make test-integration`)
 ├── .github/workflows/ci.yml  gofmt/vet/staticcheck/test/-race, cross-build, etcd, e2e
 ├── resources/               README / docs screenshots (captured from the real binary)
 ├── tools/screenshots/       regenerates them: drive the TUI in tmux, render ANSI → PNG
@@ -148,18 +152,22 @@ The boot sequence ([cmd/etcd-walker/main.go](../cmd/etcd-walker/main.go)) is:
    overrides config" precise per field; `boolFlag.IsBoolFlag` is what lets
    `-read-only` be written bare. Registration and bundling are one function
    on purpose — see B-17 in §12.
-2. Parse `flag.Parse()`.
-3. Seed hard-coded defaults (host `127.0.0.1`, port `2379`,
-   protocol `auto`, timeout `5s`).
-4. Call `config.Load(path)` to read the JSON file. Missing file is **not**
+2. Parse `flag.Parse()`; `-version` prints the version string and exits
+   here.
+3. Call `config.Load(path)` to read the JSON file. Missing file is **not**
    an error; `Load` returns `(nil, nil)` so the program just keeps the
-   defaults.
-5. Hand the config and the flag bundle to `resolve()`, which applies the
-   config-file values and then overlays any explicitly-set CLI flag,
-   returning the `model.Options` (how to reach the cluster) and the
-   `controller.Policy` (what this session may do to it — see §13).
-6. `controller.NewController(opts, policy)`.
-7. `ctrl.Run()` enters the tview main loop and blocks until the user
+   defaults. A file that exists but cannot be read or parsed is logged as a
+   warning and ignored — startup continues on defaults.
+4. Hand the config and the flag bundle to `resolve()`, which seeds the
+   hard-coded defaults (host `127.0.0.1`, port `2379`, protocol `auto`; the
+   5 s timeout default is applied by the model when `TimeoutSeconds` is 0),
+   applies the config-file values and then overlays any explicitly-set CLI
+   flag. It returns the `model.Options` (how to reach the cluster), the
+   `controller.Policy` (what this session may do to it — see §13) and a
+   `session` (debug, dual pane, live).
+5. `controller.NewController(opts, policy)`, then `SetDualPane` and
+   `SetLive` from the session.
+6. `ctrl.Run()` enters the tview main loop and blocks until the user
    quits.
 
 This three-tier precedence (defaults → file → flags) is applied
@@ -223,6 +231,7 @@ type backend interface {
     history(key string, limit int) ([]*Revision, bool, error)
     authStatus() (enabled bool, known bool, err error)
     export(dir string, rev int64) (map[string]string, error)
+    importItems(items []kvPair, overwrite bool) (written, skipped int, err error)
     watch(ctx context.Context, dir string) <-chan WatchEvent        // live mode (§15.1)
 }
 ```
@@ -302,11 +311,13 @@ only the explicit-`v3` arm called it, which is finding B-2 in §12.
 
 `model.NewModel(opts)` honours `opts.Protocol`:
 
-* `"v3"` — build a v3 backend; surface auth errors with a hint to set
-  credentials.
+* `"v3"` — build a v3 backend; a probe error is returned as-is (the
+  controller adds a credentials hint when etcd reports an empty user name).
 * `"v2"` — build a v2 backend.
-* `"auto"` (default) — try v3 first, and fall back to v2 if the v3 probe
-  fails. The chosen protocol is exposed via `Model.ProtocolVersion()` so
+* `"auto"` (default) — try v3 first. A v3 probe refused for missing
+  credentials stops there with a hint to set `--username`/`--password`
+  (falling back would only hide the real problem); any other v3 failure
+  falls back to v2. The chosen protocol is exposed via `Model.ProtocolVersion()` so
   the controller can show it in the header.
 
 All three arms validate connectivity with the backend's `probe()` (§5.1)
@@ -321,8 +332,7 @@ hierarchy `etcd-walker` adopts two conventions:
 * When listing under `prefix/`, any key whose remaining path contains a
   `/` is rendered as a **synthetic** subdirectory.
 * `mkdir(p)` writes a marker key `p/.dir` so that an "empty directory"
-  can exist; the controller filters `.dir` markers out of the user-facing
-  listing and `export()`/`search()` skip them too. `model.IsReservedName`
+  can exist; v3 `ls` drops `.dir` markers from the listing itself, and `export()`/`search()` skip them too. `model.IsReservedName`
   lets the controller refuse creating a key literally named `.dir`, which
   would otherwise be invisible and make its parent a phantom directory.
 
@@ -341,7 +351,8 @@ gRPC dial options. `TimeoutSeconds` (default 5) becomes the
 `DialTimeout` and the per-request `context.WithTimeout` budget so a
 broken server cannot hang the UI. Whole-subtree operations get stretched
 budgets: directory rename/copy use `4×` (min 20 s, `treeTimeout`) — per
-transaction on v3 and per write on v2, never for the whole tree, which made
+transaction on v3, and on v2 for the recursive read while each write gets
+the ordinary timeout; never for the whole tree, which made
 any tree of more than ~140 keys fail half-way over a 140 ms link — and
 export/search use `10×` (min 30 s).
 
@@ -552,6 +563,7 @@ type Controller struct {
     startupErr error
 
     liveState                            // watches, health ping, header error (§15.1)
+    focusState                           // cursor-burst coalescing of details refreshes (§7.3)
     headerBase   string                  // header text without the live badge
     headerColor  tcell.Color
     quietDetails bool                    // live refresh: no modal on a details error
@@ -603,7 +615,7 @@ type Node struct {
   the active pane, and the second pane is parked in `inactive` (§14.3).
 * `startupErr` — captured from `model.NewModel`; instead of crashing the
   process the controller renders the error inside the TUI on
-  `Run()`, so a bad config produces a friendly screen rather than a stack
+  `Run()`, so an unreachable or misconfigured cluster produces a friendly screen rather than a stack
   trace.
 
 ### 7.2 Event flow
@@ -614,7 +626,7 @@ type Node struct {
 * On **both** panes' lists — one shared capture, since it always acts on
   whichever pane is active and only that one has the focus (§14.3): every
   other hotkey (`Ctrl+N`, `Ctrl+D`, `Delete`, `Ctrl+E`, `Ctrl+R`, `Ctrl+T`,
-  `Ctrl+V`, `Ctrl+G`, `Ctrl+U`, `Ctrl+B`, `Ctrl+L`, `Tab`, `F5`, `F6`, `Ctrl+P`,
+  `Ctrl+V`, `Ctrl+G`, `Ctrl+U`, `Ctrl+B`, `Ctrl+L`, `Tab`/`Shift+Tab`, `F5`, `F6`, `Ctrl+P`,
   `Ctrl+Y`, `Ctrl+S`, `/`, `Ctrl+F`, `Ctrl+J`, `Ctrl+W`, `Ctrl+O`, `Ctrl+A`,
   `Ctrl+H`, `Backspace`).
 
@@ -626,7 +638,7 @@ type Node struct {
 Each hotkey calls a small method (`create`, `duplicate`, `delete`,
 `editMultiline`, `rename`, `setTTL`, `history`, `goToRevision`,
 `showSnapshots`, `toggleLive`, `crossTransfer`, `copyPath`, `copyValue`, `search`,
-`findRecursive`, `jump`, `export`, `importJSON`, `showJournal`) which opens
+`findRecursive`, `jump`, `export`, `importJSON`, `showJournal`, `showHotkeys`) which opens
 the appropriate dialog and, on submission, calls into the model and then
 `updateList()` to refresh the listing. The two pane bindings are the
 exception: `Ctrl+B` calls `SetDualPane` and `Tab` calls `switchPane`, both of
@@ -640,7 +652,7 @@ screens (§7.5).
 
 `updateList()` is the central refresh routine:
 
-1. `makeNodeMap()` — `model.Ls(currentDir)` merged with
+1. `makeNodeMap()` — `paneLs(currentDir)` (at the pane's revision, §14.1) merged with
    `injected[currentDir]` (the server listing wins on collisions). On error
    the refresh is **non-fatal**: an error modal is shown and the controller
    falls back to `lastGoodDir` (§9.2); on success `lastGoodDir` advances.
@@ -661,7 +673,8 @@ The selection handler is installed once in `Run()` via
 previous one — a held arrow key — draws only the key's path and
 "refreshing…" (never a cached value, B-7) and leaves one trailing
 `fillDetails()` for when the cursor rests, so a burst costs two reads instead
-of one per row (B-31). Directories cost no read and are always drawn at once.
+of one per row (B-31). Directories are always drawn at once (one listing for
+the child counts; there is no value to fetch).
 Every non-navigation key first completes a pending refresh
 (`settleDetails`), because Ctrl+Y and the TTL form's prefill read the node
 `fillDetails` refreshes; `detailsGen` drops a deferred refresh that another
@@ -677,14 +690,13 @@ preview adapts to the value: JSON objects/arrays are re-indented
 non-UTF8 values get an xxd-style hex dump of the first 256 bytes
 (`hexDump`). All preview text passes through `tview.Escape` so `[…]`
 sequences in values are not eaten as color tags. For directories it instead
-does a live `Ls` to report child/subdir/key counts.
+does a `paneLs` (at the pane's revision) to report child/subdir/key counts.
 
 Because v3 listings are keys-only (§5.3), this on-focus re-read is also
 what populates the value in the details pane and in the edit dialogs.
 
 Because a v3 lease TTL is a live countdown (§5.5), `fillDetails()` re-reads
-the focused **key** from the server with `model.Get` on every selection
-change, replacing the node cached at list time so the TTL and value stay
+the focused **key** from the server with `paneGet` when the cursor rests on it, replacing the node cached at list time so the TTL and value stay
 current as the user moves the cursor on and off the key. When that read
 fails — or the path is no longer a key — it falls back to the cached node
 **and says so**: the entry is marked stale, the pane leads with a red banner
@@ -803,8 +815,8 @@ terminals limit the whole escape sequence). Oversized values fail cleanly
 with `ErrTooLarge` instead of silently copying a truncated string; the
 error message names both sizes so the user knows why.
 
-Failures are non-fatal: the controller shows "Copied" / "Copy failed" in
-a small modal and otherwise carries on.
+Failures are non-fatal: the controller shows a "Copied" notice, or a red
+"Clipboard error" modal, and otherwise carries on.
 
 ---
 
@@ -820,9 +832,10 @@ trace without disturbing the interface.
 
 ### 9.2 Error handling philosophy
 
-* **Startup errors** (bad config, unreachable etcd) are stored on the
-  controller and rendered inside the TUI on `Run()`, not printed to
-  stderr.
+* **Startup errors** from `model.NewModel` (unreachable etcd, auth, TLS)
+  are stored on the controller and rendered inside the TUI on `Run()`, not
+  printed to stderr. A config file that cannot be loaded is logged to
+  stderr as a warning and ignored (defaults apply).
 * **Operational errors** (a failed `set`, a denied `del`) become red
   modal dialogs that the user dismisses and continues.
 * **Listing failures** (e.g. a timeout while entering a directory) are
@@ -857,16 +870,17 @@ since F-3: `var Version` in [pkg/version/version.go](../pkg/version/version.go).
 The `Makefile` is the primary entry point and encodes the full cross-build
 matrix; the shell scripts remain as thin legacy helpers.
 
-* `make` / `make help` — list every target with the resolved `VERSION`.
+* `make` / `make help` — list the main targets with the resolved `VERSION`
+  (per-arch `deb-*`/`rpm-*`/`freebsd-pkg-*` targets and `run` are left out).
 * `make all` — **the release, built hermetically.** It builds the builder
   image from [packaging/docker/Dockerfile](../packaging/docker/Dockerfile) and
   runs `make release` inside it; the host needs only docker. What makes it
   hermetic:
   * the Go toolchain is the `golang` image matching `go.mod`'s `toolchain`
     line, pinned by digest;
-  * `dpkg-deb`, `rpmbuild`, `makensis` and `python3` come from a dated
+  * `rpmbuild`, `makensis` and `python3` come from a dated
     `snapshot.debian.org` archive, so a rebuild later installs the same
-    versions;
+    versions; `dpkg-deb` is the base image's own, pinned with it;
   * every Go module is downloaded (checksum-verified against `go.sum`) when
     the image is built, and the release then runs with `--network none` and
     `GOPROXY=off`, so it cannot fetch anything;
@@ -975,19 +989,20 @@ Equivalent raw commands, if you prefer not to use the Makefile:
 
 ## 10a. Testing & CI
 
-Four layers, all runnable from the Makefile:
+Several layers; all but the TUI request profile run from the Makefile:
 
 | Layer | Command | What it covers |
 |-------|---------|----------------|
 | Unit | `make test` / `make test-race` | Everything below, against in-memory fakes. Hermetic — no network, no screen. |
 | Coverage | `make cover` | Prints the total; `coverage.out` is git-ignored. |
-| Integration | `make test-integration` | The `integration`-tagged suites in `pkg/model` and `pkg/controller`, against a **real etcd**. |
+| Integration | `make test-integration` | The `integration`-tagged suites in `pkg/model` and `pkg/controller`, against a **real etcd**. With no `ETCD_WALKER_TEST_ENDPOINT` it is hermetic ([test/e2e/integration.sh](../test/e2e/integration.sh)): it brings up its own etcd from the e2e compose file on free loopback ports and tears it down afterwards. Pass 1 uses default limits and runs everything: v3 and its `/metrics` for the request budgets, v2, and an auth cluster with a user scoped to `/app/` and one that may read only `/cfg/k`. Pass 2 runs the model suite against `etcd-limits` (`--max-txn-ops=16`, `--max-request-bytes=64 KiB`, compose profile `integration`), where every batch must shrink and still succeed. The budgets are skipped there because they assume default limits. With the endpoint set (as CI does), it uses that cluster. |
 | Request budgets | `make test-integration` (needs etcd's `/metrics` on the client port) | `rpc_budget_integration_test.go`: every model operation's cost read from the **server's** counters (`grpc_server_started_total`, v2 `etcd_http_received_total`), asserted against a budget — a bulk write turned back into a request-per-key loop fails here while every functional test passes. Use an etcd nothing else talks to. |
 | TUI request profile | `python3 test/e2e/perf.py --bin … [--compare old.json]` | The real binary's per-action request counts (startup, cursor moves and bursts, live idle, a live change, history, a 2000-key directory), for comparing two builds. |
 | End-to-end | `make e2e` | Hermetic: the real binary in tmux against its own dockerised v3, v2, auth and TLS clusters (§15.3). |
 
 ```bash
-make test-integration                     # real etcd, default 127.0.0.1:2379
+make test-integration                     # own etcd v3/v2/auth/limits via docker compose
+make test-integration IT="-run Budget"    # extra go test flags for the compose run
 ETCD_WALKER_TEST_ENDPOINT=10.0.0.5:2379 \
 ETCD_WALKER_TEST_V2_ENDPOINT=10.0.0.5:2479 make test-integration
 make e2e                                  # needs docker compose, tmux, python3, openssl
@@ -1022,7 +1037,10 @@ lease test genuinely deletes the sibling key when the guard is removed, which
 no fake proved. The suite writes everything under a per-test
 `/etcd-walker-it/<test>-<nanos>` prefix and deletes it on cleanup, and reads
 `ETCD_WALKER_TEST_ENDPOINT` / `_USER` / `_PASSWORD` from the environment, plus
-`ETCD_WALKER_TEST_V2_ENDPOINT` for the v2 live/CAS cases (skipped when unset).
+`ETCD_WALKER_TEST_V2_ENDPOINT` for the v2 live/CAS cases,
+`_SCOPED_ENDPOINT` / `_SCOPED_USER` / `_SCOPED_PASSWORD` and `_ONEKEY_USER` /
+`_ONEKEY_PASSWORD` for the prefix-scoped and one-key auth cases (each skipped
+when unset), and `_METRICS` to override the budgets' metrics URL.
 
 **CI** ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) runs four jobs
 on push and PR: `build` (gofmt check, vet with and without the `integration`
@@ -1325,8 +1343,10 @@ out of the two-pane work for free.
 **Why an explicit parameter and not two method families.** A live `Ls` beside
 a historical `LsAt` invites exactly one bug: a read site that picks the live
 name while the pane is pinned. The result is not an error — it is today's data
-under a historical title, which is worse. With one signature the revision is
-impossible to omit; a write path that genuinely means "check the cluster now"
+under a historical title, which is worse. So the backend has one signature per
+read, and the controller's `modelAPI` exposes only the `…At(…, rev)` forms:
+a controller read cannot omit the revision. (`Model` keeps `Ls`/`Get`/
+`Export`/`Search` as rev-0 conveniences outside that interface.) A write path that genuinely means "check the cluster now"
 spells that out as `GetAt(key, 0)`.
 
 **A pinned pane is read-only.** `guarded` refuses every mutation while
@@ -1554,7 +1574,7 @@ CI runs it as the `e2e` job. Scenario groups:
 | rounds 1–3 | live create/update/delete/nested changes and cursor stability, toggling, dual panes, time travel, TTL/lease expiry, odd key names, every conflict-dialog path (huge, binary, protected), refreshes under an open dialog/editor, resize, disconnect, a paused server, a recreated cluster, compaction, auth token expiry, revoked permissions, write storms |
 | gaps (`g-*`) | quick search under live refresh, the TTL dialog, create/rename/duplicate/delete from the UI, directory delete + undo snapshot restore, live from the config file, rapid navigation, v2 directory TTL, journal, history restore, a 3000-key directory, TLS/mTLS (good, untrusted CA, no client cert, skip-verify), F6 between live panes |
 | faults (`f-*`, `EW_FAULTS=1`, root) | netem injected into the cluster container's namespace: 600 ms RTT, 30 % loss, a 100 % blackhole (no RST) during a save and at startup, and a link flapping every second |
-| request economy (`vps-*`) | a 300-key (v3) / 160-key (v2) directory duplicated and renamed through the UI and checked key-for-key (B-27), a held-arrow cursor burst landing on the right key with its real value (B-31) |
+| request economy (`vps-*`) | a 300-key (v3) / 160-key (v2) directory duplicated and renamed through the UI and checked key-for-key (B-27), a held-arrow cursor burst landing on the right key with its real value (B-31), a user whose role covers only `/app/` starting the walker and browsing it with `/` honestly refused (B-32) |
 | outages (`b-*`; the network ones need `EW_FAULTS=1`) | a 75 s blackhole with writes landing meanwhile (live v3/v2 and non-live), the watch's resume point compacted away during an outage, RTT above the operation timeout (the `(cached)` marker and red header must both clear afterwards), SIGTERM, 300-character and 40-level-deep keys, a watched directory replaced by a key of the same name |
 
 B-19..B-26 were found this way or by the gap review that wrote the `g-*`

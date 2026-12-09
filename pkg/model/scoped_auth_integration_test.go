@@ -15,7 +15,7 @@ import (
 //	ETCD_WALKER_TEST_SCOPED_USER      a user with readwrite on --prefix /app/
 //	ETCD_WALKER_TEST_SCOPED_PASSWORD
 //	ETCD_WALKER_TEST_ONEKEY_USER      a user with read on the single key /cfg/k
-//	ETCD_WALKER_TEST_ONEKEY_PASSWORD  (/cfg/k and /cfg/k/child must exist)
+//	ETCD_WALKER_TEST_ONEKEY_PASSWORD  (/cfg/k = "secret" and /cfg/k/child must exist)
 func scopedModel(t *testing.T, userVar, passVar string) *Model {
 	t.Helper()
 	ep, user := os.Getenv("ETCD_WALKER_TEST_SCOPED_ENDPOINT"), os.Getenv(userVar)
