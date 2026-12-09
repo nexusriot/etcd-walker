@@ -5,7 +5,7 @@ ids (`L-*`) refer to [DESIGN.md §12](DESIGN.md); feature ids (`F-*`, `N-*`)
 are referenced back from there and from §13. Nothing here is scheduled — it
 is an ordered menu.
 
-The current version is **0.11.4**: `make test-integration` became hermetic
+The current version is **0.15.0**: `make test-integration` became hermetic
 (it brings up its own etcd clusters with docker compose, including one with
 lowered request limits, when no endpoint is given), and the docs were
 re-checked against the code (DESIGN §10a). Before it, 0.11.3 made `make all`
@@ -23,7 +23,7 @@ documentation-accuracy pass over the 0.10.0 feature round. 0.10.0 added time-tra
 snapshots for recursive deletes (N-25) and the two-pane layout (F-20),
 described in [DESIGN.md §14](DESIGN.md). 0.9.0 carried the safety work
 (F-4, F-5, N-6, N-11, N-14, N-21) and every fix from the B-1..B-18 rounds.
-The last tag is 0.11.0 (2026-11-27), so 0.11.1–0.11.4 are unreleased so far.
+The last tag is 0.11.0 (2026-11-27), so 0.11.1–0.11.3 and 0.15.0 are unreleased so far.
 
 **2026-11-26** shipped F-3 (single-sourced version + `-version`), F-1 (live
 refresh) and N-1 (conflict-safe saves), described in DESIGN §9.3 and §15,

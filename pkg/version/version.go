@@ -16,7 +16,7 @@ import (
 
 // Version is the release version. A var, not a const, so -ldflags -X can
 // override it.
-var Version = "0.11.4"
+var Version = "0.15.0"
 
 // Commit is the VCS revision the binary was built from. Normally left empty:
 // String falls back to what the Go toolchain stamped into the build info
