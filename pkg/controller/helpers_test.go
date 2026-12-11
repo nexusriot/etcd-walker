@@ -55,15 +55,15 @@ func TestFormatTTL(t *testing.T) {
 
 func TestNormAbs(t *testing.T) {
 	cases := map[string]string{
-		"":             "/",
-		"   ":          "/",
-		"/":            "/",
-		"foo":          "/foo",
-		"/foo/":        "/foo",
-		"/foo//bar":    "/foo/bar",
-		"foo/bar/":     "/foo/bar",
-		"///a///b///":  "/a/b",
-		"  /foo/bar  ": "/foo/bar",
+		"":            "/",
+		"   ":         "/   ",
+		"/":           "/",
+		"foo":         "/foo",
+		"/foo/":       "/foo",
+		"/foo//bar":   "/foo/bar",
+		"foo/bar/":    "/foo/bar",
+		"///a///b///": "/a/b",
+		"/foo/bar  ":  "/foo/bar  ",
 	}
 	for in, want := range cases {
 		if got := normAbs(in); got != want {

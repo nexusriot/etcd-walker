@@ -2,7 +2,7 @@
 # which cross-compiles the static Go binary first and passes it in:
 #
 #   rpmbuild -bb --target <arch> \
-#     --define "ew_version 0.15.0" --define "ew_binary /path/to/etcd-walker" \
+#     --define "ew_version 0.15.1" --define "ew_binary /path/to/etcd-walker" \
 #     --define "ew_license /path/to/LICENSE" packaging/rpm/etcd-walker.spec
 #
 # Nothing is compiled here, so the same spec packages any target arch from

@@ -2,9 +2,9 @@
 ; (part of `make all`) with makensis, which runs on Linux, so the installer is
 ; produced in the same hermetic builder as every other artifact:
 ;
-;   makensis -DVERSION=0.15.0 -DVIVERSION=0.15.0.0 \
+;   makensis -DVERSION=0.15.1 -DVIVERSION=0.15.1.0 \
 ;            -DBINARY=/abs/etcd-walker.exe -DLICENSE=/abs/LICENSE \
-;            -DOUTFILE=/abs/etcd-walker-0.15.0-windows-amd64-setup.exe \
+;            -DOUTFILE=/abs/etcd-walker-0.15.1-windows-amd64-setup.exe \
 ;            packaging/windows/etcd-walker.nsi
 ;
 ; It installs etcd-walker.exe under Program Files, registers an uninstaller in

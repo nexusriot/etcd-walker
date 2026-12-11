@@ -3,6 +3,7 @@ package controller
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
+	"github.com/nexusriot/etcd-walker/pkg/model"
 	"github.com/rivo/tview"
 )
 
@@ -149,11 +151,18 @@ func writeSnapshot(snap snapshot) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	file := filepath.Join(dir, snapshotFileName(snap.Path, snap.Created))
-	if err := os.WriteFile(file, raw, 0o600); err != nil {
-		return "", fmt.Errorf("write %s: %w", file, err)
+	pattern := strings.TrimSuffix(snapshotFileName(snap.Path, snap.Created), ".json") + "-*.json"
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
 	}
-	return file, nil
+	_, writeErr := f.Write(raw)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		os.Remove(f.Name())
+		return "", fmt.Errorf("write %s: %w", f.Name(), err)
+	}
+	return f.Name(), nil
 }
 
 // readSnapshot loads one snapshot file.
@@ -235,31 +244,36 @@ func humanBytes(n int64) string {
 // an inconvenience. When the snapshot cannot be written the delete is refused
 // rather than quietly proceeding unprotected — anyone who wants it anyway can
 // turn snapshots off with -no-snapshot.
-func (c *Controller) snapshotForDelete(dir string) (string, bool) {
+func (c *Controller) snapshotForDelete(dir string) (string, int64, bool) {
 	if !c.policy.SnapshotBeforeDelete {
-		return "", true
+		return "", 0, true
 	}
 	if c.policy.DryRun {
 		// Nothing is being deleted, so there is nothing to undo.
-		return "", true
+		return "", 0, true
 	}
-	data, err := c.model.ExportAt(dir, 0)
+	data, rev, err := c.model.ExportForDelete(dir)
 	if err != nil {
 		c.error("Delete cancelled", fmt.Errorf(
 			"could not read %s to save an undo snapshot, so nothing was deleted: %w", dir, err), false)
-		return "", false
+		return "", 0, false
 	}
 	if len(data) == 0 {
-		return "Nothing to snapshot: the subtree held no keys.", true
+		return "Nothing to snapshot: the subtree held no keys.", rev, true
 	}
-	rev, _ := c.model.Revision() // absent on v2; recorded as 0
+	for k := range data {
+		if !utf8.ValidString(k) || normAbs(k) != k || k == "/" || model.IsReservedName(baseOf(k)) {
+			c.error("Delete cancelled", fmt.Errorf("the undo snapshot cannot restore the exact key %q", k), false)
+			return "", 0, false
+		}
+	}
 	file, err := writeSnapshot(newSnapshot(dir, c.endpoint, rev, time.Now(), data))
 	if err != nil {
 		c.error("Delete cancelled", fmt.Errorf(
 			"could not save the undo snapshot, so nothing was deleted: %w\n\nRun with -no-snapshot to delete without one", err), false)
-		return "", false
+		return "", 0, false
 	}
-	return fmt.Sprintf("Undo snapshot: %d keys saved to %s (Ctrl+U to restore).", len(data), file), true
+	return fmt.Sprintf("Undo snapshot: %d keys saved to %s (Ctrl+U to restore).", len(data), file), rev, true
 }
 
 // showSnapshots lists the undo snapshots taken by recursive deletes, newest

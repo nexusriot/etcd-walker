@@ -7,8 +7,8 @@ payload under its absolute install path. `pkg create` is only available on
 FreeBSD, but the format is simple and stable, so the Makefile writes it
 directly from the cross-compiled static binary:
 
-    mkpkg.py --version 0.15.0 --arch amd64 --binary dist/... \
-             --license LICENSE --out build/etcd-walker-0.15.0-freebsd-amd64.pkg
+    mkpkg.py --version 0.15.1 --arch amd64 --binary dist/... \
+             --license LICENSE --out build/etcd-walker-0.15.1-freebsd-amd64.pkg
 
 Install on FreeBSD with `pkg add ./etcd-walker-…pkg`.
 """

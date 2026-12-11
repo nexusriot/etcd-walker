@@ -197,8 +197,8 @@ func TestScriptSafe(t *testing.T) {
 func TestModelAPISurfaceIsJournalled(t *testing.T) {
 	iface := reflect.TypeOf((*modelAPI)(nil)).Elem()
 
-	// 21: Watch and Ping (live mode, F-1) are reads and are promoted.
-	const knownMethods = 21
+	// ExportForDelete is a promoted read. DelDirAt is a journalled write.
+	const knownMethods = 23
 	if got := iface.NumMethod(); got != knownMethods {
 		t.Fatalf("modelAPI has %d methods, expected %d — if you added one, decide "+
 			"whether it mutates: mutators must be overridden in journaling (and "+
@@ -228,6 +228,7 @@ func TestEveryMutatorIsRecorded(t *testing.T) {
 		"SetKeepTTL": func(w *journaling) error { return w.SetKeepTTL("/k", "v", 0, 0, 0) },
 		"MkDir":      func(w *journaling) error { return w.MkDir("/d") },
 		"Del":        func(w *journaling) error { return w.Del("/k") },
+		"DelDirAt":   func(w *journaling) error { return w.DelDirAt("/d", 7) },
 		"DelDir":     func(w *journaling) error { return w.DelDir("/d") },
 		"RenameDir":  func(w *journaling) error { return w.RenameDir("/d", "/e") },
 		"RenameKey":  func(w *journaling) error { return w.RenameKey("/k", "/j") },

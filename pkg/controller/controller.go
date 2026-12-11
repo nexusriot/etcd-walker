@@ -46,6 +46,8 @@ type modelAPI interface {
 	MkDir(directory string) error
 	Del(key string) error
 	DelDir(key string) error
+	DelDirAt(key string, rev int64) error
+	ExportForDelete(dir string) (map[string]string, int64, error)
 	RenameDir(oldDir, newDir string) error
 	RenameKey(oldKey, newKey string) error
 	CopyKey(src, dst string) error
@@ -89,7 +91,7 @@ func (p Policy) protects(path string) (string, bool) {
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		pfx := normAbs(raw)
+		pfx := normAbs(strings.TrimSpace(raw))
 		if pfx == "/" || target == pfx || strings.HasPrefix(target, pfx+"/") {
 			return pfx, true
 		}
@@ -364,7 +366,6 @@ func titlePath(p string) string {
 }
 
 func normAbs(p string) string {
-	p = strings.TrimSpace(p)
 	if p == "" {
 		return "/"
 	}
@@ -569,7 +570,7 @@ func (c *Controller) setStale(mapKey string, entry *Node, stale bool) {
 	}
 	entry.stale = stale
 	for i := 0; i < c.view.List.GetItemCount(); i++ {
-		if _, sec := c.view.List.GetItemText(i); strings.TrimSpace(sec) == mapKey {
+		if _, sec := c.view.List.GetItemText(i); sec == mapKey {
 			c.view.List.SetItemText(i, c.rowLabel(entry, displayName(baseOf(entry.node.Name), entry.node.IsDir)), mapKey)
 			return
 		}
@@ -674,7 +675,6 @@ func (c *Controller) renderList() []string {
 			c.view.List.AddItem(label, mk, 0, func() {
 				i := c.view.List.GetCurrentItem()
 				_, curMK := c.view.List.GetItemText(i) // secondary text is mapKey
-				curMK = strings.TrimSpace(curMK)
 				if val, ok := c.currentNodes[curMK]; ok && val.node.IsDir {
 					// Save cursor before moving
 					c.position[c.currentDir] = c.view.List.GetCurrentItem()
@@ -923,7 +923,7 @@ func (c *Controller) confirmTyped(prompt, want string, do, onCancel func()) {
 		// Drop this dialog before anything below adds its own: modals share
 		// the "modal" page name.
 		c.view.Pages.RemovePage("modal")
-		if key != tcell.KeyEnter || strings.TrimSpace(inp.GetText()) != want {
+		if key != tcell.KeyEnter || inp.GetText() != want {
 			// When a caller takes the screen back — the value editor re-opens
 			// with the user's unsaved text — do NOT also queue a notice. The
 			// editor swaps the application root, so a modal added to Pages here
@@ -964,7 +964,6 @@ func (c *Controller) copyPath() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 
 	// Copy current directory when cursor is on "[..]"
 	if mapKey == ".." {
@@ -1008,7 +1007,6 @@ func (c *Controller) copyValue() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 
 	if mapKey == ".." {
 		return nil
@@ -1188,7 +1186,7 @@ func (c *Controller) Down(cur string) {
 }
 
 func (c *Controller) Up() {
-	fields := strings.FieldsFunc(strings.TrimSpace(c.currentDir), splitFunc)
+	fields := strings.FieldsFunc(c.currentDir, splitFunc)
 	if len(fields) == 0 {
 		return
 	}
@@ -1245,7 +1243,7 @@ func (c *Controller) Run() error {
 			if idx != c.active || c.quietDetails {
 				return
 			}
-			c.onFocus(strings.TrimSpace(secondary))
+			c.onFocus(secondary)
 		})
 	}
 	c.updateList()
@@ -1298,17 +1296,16 @@ func (c *Controller) search() *tcell.EventKey {
 // written cancels the delete: the alternative is destroying a subtree with
 // nothing to put back.
 func (c *Controller) deleteNode(val *Node) {
-	snapNote := ""
+	var snapNote string
+	var err error
 	if val.node.IsDir {
-		note, ok := c.snapshotForDelete(val.node.Name)
+		var rev int64
+		var ok bool
+		snapNote, rev, ok = c.snapshotForDelete(val.node.Name)
 		if !ok {
 			return
 		}
-		snapNote = note
-	}
-	var err error
-	if val.node.IsDir {
-		err = c.model.DelDir(val.node.Name)
+		err = c.model.DelDirAt(val.node.Name, rev)
 	} else {
 		err = c.model.Del(val.node.Name)
 	}
@@ -1331,7 +1328,6 @@ func (c *Controller) delete() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i) // secondary text is mapKey
-	mapKey = strings.TrimSpace(mapKey)
 
 	if mapKey == ".." {
 		return nil
@@ -1434,7 +1430,6 @@ func (c *Controller) rename() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 	if mapKey == ".." {
 		return nil
 	}
@@ -1511,7 +1506,6 @@ func (c *Controller) setTTL() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 	if mapKey == ".." {
 		return nil
 	}
@@ -1583,7 +1577,6 @@ func (c *Controller) editMultiline() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 	if mapKey == ".." {
 		return nil
 	}
@@ -1879,6 +1872,12 @@ func (c *Controller) writeExport(filename string) {
 		return
 	}
 
+	for k, v := range data {
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			c.error("Export failed", fmt.Errorf("key %q contains a non-UTF-8 name or value that the JSON export cannot preserve", k), false)
+			return
+		}
+	}
 	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		c.error("Export failed", err, false)
@@ -1895,7 +1894,6 @@ func (c *Controller) writeExport(filename string) {
 // path. Absolute keys (leading '/') are used as-is; relative keys are joined
 // onto the current directory.
 func (c *Controller) resolveImportKey(k string) string {
-	k = strings.TrimSpace(k)
 	if strings.HasPrefix(k, "/") {
 		return normAbs(k)
 	}
@@ -1973,6 +1971,29 @@ func (c *Controller) importJSON() *tcell.EventKey {
 	return nil
 }
 
+// parseImport validates every entry before offering a bulk write.
+func (c *Controller) parseImport(data []byte) (map[string]string, error) {
+	var raw map[string]*string
+	if !utf8.Valid(data) {
+		return nil, errors.New("JSON file contains invalid UTF-8")
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	items := make(map[string]string, len(raw))
+	for name, value := range raw {
+		if value == nil {
+			return nil, fmt.Errorf("expected a string value for key %q", name)
+		}
+		key := c.resolveImportKey(name)
+		if _, exists := items[key]; exists {
+			return nil, fmt.Errorf("multiple entries resolve to key %q", key)
+		}
+		items[key] = *value
+	}
+	return items, nil
+}
+
 // promptImportMode parses the chosen file and asks how to treat existing keys.
 func (c *Controller) promptImportMode(path string) {
 	data, err := os.ReadFile(path)
@@ -1981,8 +2002,8 @@ func (c *Controller) promptImportMode(path string) {
 		c.error("Cannot read file", fmt.Errorf("%s: %w", path, err), false)
 		return
 	}
-	var items map[string]string
-	if err := json.Unmarshal(data, &items); err != nil {
+	items, err := c.parseImport(data)
+	if err != nil {
 		c.view.Pages.RemovePage("modal")
 		c.error("Invalid JSON", fmt.Errorf("%s: %w", filepath.Base(path), err), false)
 		return
@@ -2001,11 +2022,8 @@ func (c *Controller) promptImportMode(path string) {
 			return
 		}
 		overwrite := label == "overwrite"
-		resolved := make(map[string]string, len(items))
 		targets := make([]string, 0, len(items))
-		for k, val := range items {
-			key := c.resolveImportKey(k)
-			resolved[key] = val
+		for key := range items {
 			targets = append(targets, key)
 		}
 		c.view.Pages.RemovePage("modal")
@@ -2013,7 +2031,7 @@ func (c *Controller) promptImportMode(path string) {
 		// whole batch, which is why the confirmation names the prefix rather
 		// than any one key.
 		c.guarded(guard{action: "import", paths: targets, do: func() {
-			written, skipped, ierr := c.model.Import(resolved, overwrite)
+			written, skipped, ierr := c.model.Import(items, overwrite)
 			if ierr != nil {
 				c.error("Import failed", ierr, false)
 				return
@@ -2190,7 +2208,7 @@ func (c *Controller) jump() *tcell.EventKey {
 			return
 		}
 
-		raw := strings.TrimSpace(inp.GetText())
+		raw := inp.GetText()
 		if raw == "" {
 			return
 		}
@@ -2256,11 +2274,11 @@ func (c *Controller) navigateTo(nd *model.Node) {
 
 	base := baseOf(nd.Name)
 	for i, v := range ordered {
-		if v == base || v == base+"/" {
+		if v == base {
 			c.view.List.SetCurrentItem(i + 1) // +1 for [..]
 			idx := c.view.List.GetCurrentItem()
 			_, mk := c.view.List.GetItemText(idx)
-			c.fillDetails(strings.TrimSpace(mk))
+			c.fillDetails(mk)
 			return
 		}
 	}
@@ -2333,7 +2351,6 @@ func (c *Controller) duplicate() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 	if mapKey == ".." {
 		return nil
 	}

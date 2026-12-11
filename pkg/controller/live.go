@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -235,7 +234,7 @@ func (c *Controller) refreshActive(details bool) {
 	c.renderList()
 	row := -1
 	for i := 0; i < c.view.List.GetItemCount(); i++ {
-		if _, sec := c.view.List.GetItemText(i); strings.TrimSpace(sec) == mk {
+		if _, sec := c.view.List.GetItemText(i); sec == mk {
 			row = i
 			break
 		}

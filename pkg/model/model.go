@@ -105,6 +105,42 @@ func (m *Model) GetAt(key string, rev int64) (*Node, error) { return m.backend.g
 func (m *Model) ExportAt(dir string, rev int64) (map[string]string, error) {
 	return m.backend.export(dir, rev)
 }
+
+// ExportForDelete returns the revision of the subtree read on v3. V2 has
+// no transaction that can guard a recursive delete and returns revision zero.
+func (m *Model) ExportForDelete(dir string) (map[string]string, int64, error) {
+	if b, ok := m.backend.(*v3Backend); ok {
+		return b.exportWithRevision(dir, 0)
+	}
+	items, err := m.Export(dir)
+	return items, 0, err
+}
+
+// DelDirAt deletes the subtree only if its remaining keys are no newer than
+// the snapshot. Revision zero requests an unconditional delete.
+func (m *Model) DelDirAt(dir string, rev int64) error {
+	if rev == 0 {
+		return m.DelDir(dir)
+	}
+	b, ok := m.backend.(*v3Backend)
+	if !ok || rev < 0 {
+		return fmt.Errorf("cannot guard directory deletion at revision %d", rev)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout*2)
+	defer cancel()
+	prefix := withTrail(dir)
+	resp, err := b.cli.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(prefix).WithPrefix(), "<", rev+1)).
+		Then(clientv3.OpDelete(prefix, clientv3.WithPrefix())).Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		return fmt.Errorf("%s changed after the undo snapshot was read; delete cancelled", dir)
+	}
+	return nil
+}
+
 func (m *Model) SearchAt(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
 	return m.backend.search(dir, query, inValues, limit, rev)
 }
@@ -1118,6 +1154,11 @@ func (b *v3Backend) renameKey(oldKey, newKey string) error {
 }
 
 func (b *v3Backend) export(dir string, rev int64) (map[string]string, error) {
+	items, _, err := b.exportWithRevision(dir, rev)
+	return items, err
+}
+
+func (b *v3Backend) exportWithRevision(dir string, rev int64) (map[string]string, int64, error) {
 	timeout := b.timeout * 10
 	if timeout < 30*time.Second {
 		timeout = 30 * time.Second
@@ -1128,7 +1169,7 @@ func (b *v3Backend) export(dir string, rev int64) (map[string]string, error) {
 	prefix := withTrail(dir)
 	resp, err := b.cli.Get(ctx, prefix, atRev(rev, clientv3.WithPrefix())...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	result := make(map[string]string, len(resp.Kvs))
@@ -1140,7 +1181,7 @@ func (b *v3Backend) export(dir string, rev int64) (map[string]string, error) {
 		}
 		result[key] = string(kv.Value)
 	}
-	return result, nil
+	return result, resp.Header.GetRevision(), nil
 }
 
 // importItems writes the pairs in batched transactions. Without overwrite
@@ -1745,8 +1786,11 @@ func (b *v2Backend) renameKey(oldKey, newKey string) error {
 	if _, err := b.api.Set(ctx, normPath(newKey), resp.Node.Value, opts); err != nil {
 		return err
 	}
-	_, err = b.api.Delete(ctx, normPath(oldKey), nil)
-	return err
+	_, err = b.api.Delete(ctx, normPath(oldKey), &clientv2.DeleteOptions{PrevIndex: resp.Node.ModifiedIndex})
+	if err != nil {
+		return fmt.Errorf("copied to %s, but could not remove %s: %w", newKey, oldKey, err)
+	}
+	return nil
 }
 
 func (b *v2Backend) export(dir string, rev int64) (map[string]string, error) {

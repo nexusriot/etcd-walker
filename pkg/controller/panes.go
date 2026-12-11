@@ -64,7 +64,7 @@ func currentMapKeyOf(l *tview.List) string {
 		return ""
 	}
 	_, sec := l.GetItemText(l.GetCurrentItem())
-	return strings.TrimSpace(sec)
+	return sec
 }
 
 // applyPaneStyles marks which pane has the focus. Without it the two panes are

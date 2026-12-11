@@ -18,9 +18,10 @@ type recordedSet struct {
 }
 
 type fakeKeysAPI struct {
-	gets    map[string]*clientv2.Response
-	sets    []recordedSet
-	deletes []string
+	gets       map[string]*clientv2.Response
+	sets       []recordedSet
+	deletes    []string
+	deleteOpts *clientv2.DeleteOptions
 }
 
 func (f *fakeKeysAPI) Get(_ context.Context, key string, _ *clientv2.GetOptions) (*clientv2.Response, error) {
@@ -35,7 +36,8 @@ func (f *fakeKeysAPI) Set(_ context.Context, key, value string, opts *clientv2.S
 	return &clientv2.Response{}, nil
 }
 
-func (f *fakeKeysAPI) Delete(_ context.Context, key string, _ *clientv2.DeleteOptions) (*clientv2.Response, error) {
+func (f *fakeKeysAPI) Delete(_ context.Context, key string, opts *clientv2.DeleteOptions) (*clientv2.Response, error) {
+	f.deleteOpts = opts
 	f.deletes = append(f.deletes, key)
 	return &clientv2.Response{}, nil
 }
@@ -92,7 +94,7 @@ func TestV2GetReturnsIndexes(t *testing.T) {
 
 func TestV2RenameKeyPreservesTTL(t *testing.T) {
 	fake := &fakeKeysAPI{gets: map[string]*clientv2.Response{
-		"/old": {Node: &clientv2.Node{Key: "/old", Value: "v", TTL: 30}},
+		"/old": {Node: &clientv2.Node{Key: "/old", Value: "v", TTL: 30, ModifiedIndex: 42}},
 	}}
 	b := &v2Backend{api: fake, timeout: time.Second}
 
@@ -108,6 +110,9 @@ func TestV2RenameKeyPreservesTTL(t *testing.T) {
 	}
 	if s.opts == nil || s.opts.TTL != 30*time.Second {
 		t.Errorf("TTL not preserved on renameKey: opts=%+v", s.opts)
+	}
+	if fake.deleteOpts == nil || fake.deleteOpts.PrevIndex != 42 {
+		t.Fatalf("source delete did not guard the copied revision: %+v", fake.deleteOpts)
 	}
 	if len(fake.deletes) != 1 || fake.deletes[0] != "/old" {
 		t.Errorf("old key not deleted: %+v", fake.deletes)

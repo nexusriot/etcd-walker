@@ -357,3 +357,17 @@ func TestHeaderColorsAndOmissions(t *testing.T) {
 		t.Errorf("header %q does not carry version.Version %q", plain, version.Version)
 	}
 }
+
+func TestParseImportRefusesLossyInput(t *testing.T) {
+	c := newTestController(&fakeModel{})
+	c.currentDir = "/app/"
+	for _, raw := range []string{
+		`{"key":"first","/app/key":"second"}`,
+		`{"key":null}`,
+		"{\"/app/key\":\"\xff\"}",
+	} {
+		if _, err := c.parseImport([]byte(raw)); err == nil {
+			t.Errorf("accepted lossy import %q", raw)
+		}
+	}
+}

@@ -464,3 +464,31 @@ func TestIntegrationRevisionIsAnUpperBound(t *testing.T) {
 		t.Errorf("read at the current revision = %q, want v", n.Value)
 	}
 }
+
+func TestIntegrationSnapshotGuardsRecursiveDelete(t *testing.T) {
+	m := integrationModel(t)
+	dir := scratch(t, m)
+	for _, key := range []string{"original", "new"} {
+		_, rev, err := m.ExportForDelete(dir)
+		if err != nil || rev == 0 {
+			t.Fatalf("snapshot revision %d: %v", rev, err)
+		}
+		if err := m.Set(dir+"/"+key, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.DelDirAt(dir, rev); err == nil {
+			t.Fatal("stale snapshot permitted deletion")
+		}
+	}
+	items, rev, err := m.ExportForDelete(dir)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("guarded delete changed the subtree: %v (%v)", items, err)
+	}
+	if err := m.DelDirAt(dir, rev); err != nil {
+		t.Fatalf("delete with fresh snapshot: %v", err)
+	}
+	items, err = m.Export(dir)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("subtree after confirmed delete: %v (%v)", items, err)
+	}
+}

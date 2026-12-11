@@ -70,7 +70,7 @@ func TestSnapshotFileName(t *testing.T) {
 // The whole point: after a recursive delete the subtree is on disk.
 func TestRecursiveDeleteWritesSnapshot(t *testing.T) {
 	dir := snapshotSandbox(t)
-	f := &fakeModel{exportData: map[string]string{
+	f := &fakeModel{rev: 17, exportData: map[string]string{
 		"/doomed/a": "1",
 		"/doomed/b": "2",
 	}}
@@ -99,6 +99,9 @@ func TestRecursiveDeleteWritesSnapshot(t *testing.T) {
 	}
 	if !reflect.DeepEqual(held, f.exportData) {
 		t.Errorf("snapshot keys = %v, want %v", held, f.exportData)
+	}
+	if snap.Revision != 17 || f.deleteRev != 17 {
+		t.Errorf("snapshot revision %d, delete revision %d, want 17", snap.Revision, f.deleteRev)
 	}
 	if snap.Path != "/doomed" || snap.Version != snapshotVersion {
 		t.Errorf("snapshot header = %+v", snap)
@@ -396,5 +399,38 @@ func TestRestoreRejectsCorruptBinaryPayload(t *testing.T) {
 	}
 	if !c.view.Pages.HasPage("modal") {
 		t.Error("expected an error modal")
+	}
+}
+
+func TestOverlappingSnapshotNamesPreserveBothBackups(t *testing.T) {
+	snapshotSandbox(t)
+	at := time.Now()
+	for _, path := range []string{"/a_b", "/a/b"} {
+		snap := newSnapshot(path, "test", 1, at, map[string]string{path + "/key": path})
+		if _, err := writeSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := listSnapshots()
+	if err != nil || len(files) != 2 {
+		t.Fatalf("expected two backups, got %v (%v)", files, err)
+	}
+	for _, file := range files {
+		snap, err := readSnapshot(file.file)
+		if err != nil || snap.Keys[file.path+"/key"] != file.path {
+			t.Fatalf("incorrect backup for %q: %v (%v)", file.path, snap, err)
+		}
+	}
+}
+
+func TestDeleteRefusesUnrestorableKeys(t *testing.T) {
+	snapshotSandbox(t)
+	for _, key := range []string{"/doomed/\xff", "/doomed//key", "/doomed/key/", "/doomed/.dir"} {
+		f := &fakeModel{exportData: map[string]string{key: "saved value"}}
+		c := deleteDirController(t, f)
+		confirmDelete(t, c, "doomed")
+		if len(f.delDirCalls) != 0 {
+			t.Errorf("deleted subtree containing unrepresentable key %q", key)
+		}
 	}
 }

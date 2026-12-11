@@ -573,6 +573,8 @@ def sc_v3_lease_expiry():
 
 def sc_odd_keys(proto):
     wipe()
+    put(proto, "/ spaced", "selected value")
+    put(proto, "/spaced", "sibling value")
     put(proto, "/with space", "1")
     put(proto, "/ünïcødé", "2")
     put(proto, "/[bracket]", "3")
@@ -582,6 +584,8 @@ def sc_odd_keys(proto):
     try:
         t.wait("● LIVE")
         t.wait("with space"); t.wait("ünïcødé"); t.wait("[bracket]")
+        select(t, "/ spaced")
+        t.wait("selected value")
         goto(t, "/app/")
         t.wait("[ /app/ ]")
         put(proto, "/apple", "changed")     # sibling with shared prefix

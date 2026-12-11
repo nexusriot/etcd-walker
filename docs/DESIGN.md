@@ -847,7 +847,7 @@ trace without disturbing the interface.
 
 ### 9.3 Versioning
 
-The user-facing version (currently **0.15.0**) lives in exactly one place
+The user-facing version (currently **0.15.1**) lives in exactly one place
 since F-3: `var Version` in [pkg/version/version.go](../pkg/version/version.go).
 
 * The header and `etcd-walker -version` read it. `-version` prints version,

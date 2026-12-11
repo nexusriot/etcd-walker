@@ -33,7 +33,6 @@ func (c *Controller) history() *tcell.EventKey {
 	}
 	i := c.view.List.GetCurrentItem()
 	_, mapKey := c.view.List.GetItemText(i)
-	mapKey = strings.TrimSpace(mapKey)
 	if mapKey == ".." {
 		return nil
 	}

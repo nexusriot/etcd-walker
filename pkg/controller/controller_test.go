@@ -21,6 +21,7 @@ import (
 // assert TTL preservation). Directory keys must carry their trailing slash,
 // the way the controller passes currentDir around.
 type fakeModel struct {
+	deleteRev  int64
 	nodes      map[string][]*model.Node     // "/dir/" -> children
 	gets       map[string]*model.Node       // "/dir/key" -> node
 	lsErr      map[string]error             // "/dir/" -> forced Ls failure
@@ -144,6 +145,13 @@ func (f *fakeModel) MkDir(d string) error { f.note("mkdir %s", d); return nil }
 func (f *fakeModel) Del(key string) error {
 	f.delCalls = append(f.delCalls, key)
 	return nil
+}
+func (f *fakeModel) DelDirAt(key string, rev int64) error {
+	f.deleteRev = rev
+	return f.DelDir(key)
+}
+func (f *fakeModel) ExportForDelete(dir string) (map[string]string, int64, error) {
+	return f.exportData, f.rev, f.exportErr
 }
 func (f *fakeModel) DelDir(key string) error {
 	f.delDirCalls = append(f.delDirCalls, key)
@@ -802,5 +810,49 @@ func TestRowLabelMarkers(t *testing.T) {
 	}
 	if strings.Contains(stale, "[yellow]") {
 		t.Errorf("stale row = %q, should not also carry the underscore colour", stale)
+	}
+}
+
+func TestListPreservesWhitespaceInKeyIdentity(t *testing.T) {
+	c := newTestController(&fakeModel{nodes: map[string][]*model.Node{
+		"/": {{Name: "/ a"}, {Name: "/a"}, {Name: "/a "}},
+	}})
+	c.updateList()
+	for i, want := range []string{"/ a", "/a", "/a "} {
+		c.view.List.SetCurrentItem(i + 1)
+		selected, ok := c.focusedNode()
+		if !ok || selected.node.Name != want {
+			t.Fatalf("row %d should select %q (selected %+v)", i+1, want, selected)
+		}
+		if got := c.resolveImportKey(want); got != want {
+			t.Errorf("import maps %q to %q", want, got)
+		}
+	}
+}
+
+func TestBinaryJSONExportLeavesExistingFileIntact(t *testing.T) {
+	path := t.TempDir() + "/backup.json"
+	if err := os.WriteFile(path, []byte("prior backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []map[string]string{{"/bad\xff": "v"}, {"/key": "\xff"}} {
+		c := newTestController(&fakeModel{exportData: data})
+		c.writeExport(path)
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "prior backup" || !c.view.Pages.HasPage("modal") {
+			t.Fatalf("binary export: got %q, error %v, expected refusal", got, err)
+		}
+	}
+}
+
+func TestNavigateToKeySharingDirectoryName(t *testing.T) {
+	key := &model.Node{Name: "/item"}
+	c := newTestController(&fakeModel{nodes: map[string][]*model.Node{
+		"/": {{Name: "/item", IsDir: true}, key},
+	}})
+	c.navigateTo(key)
+	selected, ok := c.focusedNode()
+	if !ok || selected.node.IsDir || selected.node.Name != key.Name {
+		t.Fatalf("jump to key selected %+v", selected)
 	}
 }

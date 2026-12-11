@@ -172,8 +172,12 @@ func (w *journaling) Del(key string) error {
 }
 
 func (w *journaling) DelDir(key string) error {
+	return w.DelDirAt(key, 0)
+}
+
+func (w *journaling) DelDirAt(key string, rev int64) error {
 	prefix := strings.TrimSuffix(normAbs(key), "/") + "/"
-	return w.apply(func() error { return w.modelAPI.DelDir(key) },
+	return w.apply(func() error { return w.modelAPI.DelDirAt(key, rev) },
 		fmt.Sprintf("delete %s recursively", key),
 		fmt.Sprintf("etcdctl del --prefix %s", shellQuote(prefix)))
 }
@@ -322,6 +326,6 @@ func (c *Controller) writeJournal(filename string) {
 // It is the contract TestModelAPISurfaceIsJournalled checks against, so adding
 // a method to modelAPI forces a deliberate decision about journalling it.
 var mutatingModelMethods = []string{
-	"Set", "SetTTL", "SetKeepTTL", "MkDir", "Del", "DelDir",
+	"Set", "SetTTL", "SetKeepTTL", "MkDir", "Del", "DelDir", "DelDirAt",
 	"RenameDir", "RenameKey", "CopyKey", "CopyDir", "Import",
 }
