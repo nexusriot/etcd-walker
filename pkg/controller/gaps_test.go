@@ -219,6 +219,20 @@ func TestFindRecursiveEmptyNoMatchAndError(t *testing.T) {
 	}
 }
 
+func TestFindPassesTheMatchMode(t *testing.T) {
+	f := &fakeModel{}
+	c := newTestController(f)
+	c.updateList()
+	c.findRecursive()
+	form := formOnScreen(t, c)
+	form.GetFormItem(0).(*tview.InputField).SetText("a.*")
+	form.GetFormItem(2).(*tview.DropDown).SetCurrentOption(int(model.MatchRegex))
+	pressButton(t, form, "Search")
+	if f.searchMode != model.MatchRegex {
+		t.Errorf("mode = %v", f.searchMode)
+	}
+}
+
 // Find in a pane pinned to the past must search the past.
 func TestFindRecursiveCarriesRevision(t *testing.T) {
 	f := liveFake()

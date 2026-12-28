@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -52,6 +53,22 @@ func (f *boolFlag) Set(s string) error {
 	return nil
 }
 
+// countFlag is a non-negative integer flag. A bad value is a usage error.
+type countFlag struct {
+	value int
+	set   bool
+}
+
+func (f *countFlag) String() string { return strconv.Itoa(f.value) }
+func (f *countFlag) Set(s string) error {
+	v, err := strconv.Atoi(s)
+	if err != nil || v < 0 {
+		return fmt.Errorf("want a non-negative whole number")
+	}
+	f.value, f.set = v, true
+	return nil
+}
+
 // splitPrefixes parses the comma-separated -protect value, dropping empties so
 // a trailing comma or a bare "" does not become a prefix that matches nothing
 // (or, worse, everything).
@@ -70,13 +87,16 @@ func splitPrefixes(raw string) []string {
 type cliFlags struct {
 	host, port, protocol      *stringFlag
 	username, password        *stringFlag
+	passwordFile              *stringFlag
 	tlsCA, tlsCert, tlsKey    *stringFlag
 	timeout, protect          *stringFlag
 	debug, tls, tlsSkipVerify *boolFlag
 	readOnly, dryRun          *boolFlag
 	noSnapshot, dual          *boolFlag
 	live                      *boolFlag
-	configPath                *string
+	ttlWarn, maxRequestBytes  *countFlag
+	// configPath is empty unless -config was given: see config.Discover.
+	configPath *string
 	// showVersion prints the version and exits before any config is read or
 	// any connection attempted, so it works on a box with no etcd at all.
 	showVersion *bool
@@ -88,7 +108,12 @@ type session struct {
 	debug bool
 	dual  bool
 	live  bool
+	// ttlWarn is how close to expiry a key is highlighted; 0 is off.
+	ttlWarn time.Duration
 }
+
+// defaultTTLWarning is the expiry-warning window when nothing sets one.
+const defaultTTLWarning = 30 * time.Second
 
 // registerFlags declares every flag on fs and returns the bundle wired to it.
 //
@@ -100,19 +125,21 @@ type session struct {
 func registerFlags(fs *flag.FlagSet) cliFlags {
 	f := cliFlags{
 		host: &stringFlag{}, port: &stringFlag{}, protocol: &stringFlag{},
-		username: &stringFlag{}, password: &stringFlag{},
+		username: &stringFlag{}, password: &stringFlag{}, passwordFile: &stringFlag{},
 		tlsCA: &stringFlag{}, tlsCert: &stringFlag{}, tlsKey: &stringFlag{},
 		timeout: &stringFlag{}, protect: &stringFlag{},
 		debug: &boolFlag{}, tls: &boolFlag{}, tlsSkipVerify: &boolFlag{},
 		readOnly: &boolFlag{}, dryRun: &boolFlag{},
 		noSnapshot: &boolFlag{}, dual: &boolFlag{}, live: &boolFlag{},
+		ttlWarn: &countFlag{}, maxRequestBytes: &countFlag{},
 	}
 	fs.Var(f.host, "host", "etcd host (e.g. 127.0.0.1)")
 	fs.Var(f.port, "port", "etcd port (e.g. 2379)")
 	fs.Var(f.protocol, "protocol", "etcd protocol: v2, v3, auto (default: auto)")
 	fs.Var(f.debug, "debug", "enable debug logging")
 	fs.Var(f.username, "username", "etcd auth username")
-	fs.Var(f.password, "password", "etcd auth password (consider using config file)")
+	fs.Var(f.password, "password", "etcd auth password (visible in ps: prefer -password-file, ETCD_WALKER_PASSWORD or the prompt)")
+	fs.Var(f.passwordFile, "password-file", "read the etcd auth password from this file")
 	fs.Var(f.tls, "tls", "enable TLS/HTTPS for etcd v3")
 	fs.Var(f.tlsCA, "tls-ca", "path to CA certificate file for TLS")
 	fs.Var(f.tlsCert, "tls-cert", "path to client certificate file for mutual TLS")
@@ -125,13 +152,15 @@ func registerFlags(fs *flag.FlagSet) cliFlags {
 	fs.Var(f.noSnapshot, "no-snapshot", "do not save an undo snapshot before deleting a directory")
 	fs.Var(f.live, "live", "start with live refresh on: panes re-list as the cluster changes (Ctrl+L toggles)")
 	fs.Var(f.dual, "dual", "start with two panes side by side (Tab switches, Ctrl+B toggles)")
+	fs.Var(f.ttlWarn, "ttl-warning", "highlight keys expiring within this many seconds (default: 30, 0 = off)")
+	fs.Var(f.maxRequestBytes, "max-request-bytes", "the server's --max-request-bytes; larger values are refused before sending (default: 1572864)")
 	f.showVersion = fs.Bool("version", false, "print the version and exit")
-	f.configPath = fs.String("config", config.DefaultPath, "config file, optional")
+	f.configPath = fs.String("config", "", "config file, optional (default: $"+config.EnvPath+", then ~/.config/etcd-walker/config.json, then "+config.DefaultPath+")")
 	return f
 }
 
-// resolve applies the three-tier precedence — hard-coded defaults, then the
-// config file, then any flag explicitly given on the command line — and splits
+// resolve applies the precedence — hard-coded defaults, then the config file
+// (already overlaid with the environment by applyEnv), then any flag explicitly given on the command line — and splits
 // the result into the connection options and the session policy.
 //
 // It is separated from main() because this is the one part of startup with
@@ -146,7 +175,7 @@ func resolve(cfg *config.Config, f cliFlags) (model.Options, controller.Policy, 
 	// Undo snapshots default ON: the protection is only worth having if it is
 	// what you get without asking.
 	policy := controller.Policy{SnapshotBeforeDelete: true}
-	var sess session
+	sess := session{ttlWarn: defaultTTLWarning}
 
 	if cfg != nil {
 		if cfg.Host != "" {
@@ -167,6 +196,10 @@ func resolve(cfg *config.Config, f cliFlags) (model.Options, controller.Policy, 
 		sess.debug = cfg.Debug
 		sess.dual = cfg.DualPane
 		sess.live = cfg.Live
+		if cfg.TTLWarningSeconds != nil {
+			sess.ttlWarn = time.Duration(max(*cfg.TTLWarningSeconds, 0)) * time.Second
+		}
+		opts.MaxRequestBytes = max(cfg.MaxRequestBytes, 0)
 		opts.TLSEnabled = cfg.TLSEnabled
 		opts.TLSCAFile = cfg.TLSCAFile
 		opts.TLSCertFile = cfg.TLSCertFile
@@ -205,6 +238,12 @@ func resolve(cfg *config.Config, f cliFlags) (model.Options, controller.Policy, 
 	}
 	if f.live.set {
 		sess.live = f.live.value
+	}
+	if f.ttlWarn.set {
+		sess.ttlWarn = time.Duration(f.ttlWarn.value) * time.Second
+	}
+	if f.maxRequestBytes.set {
+		opts.MaxRequestBytes = f.maxRequestBytes.value
 	}
 	// The flag is spelled as the negation, so -no-snapshot turns the default
 	// off and -no-snapshot=false turns it back on over a config that disabled it.
@@ -245,6 +284,12 @@ func resolve(cfg *config.Config, f cliFlags) (model.Options, controller.Policy, 
 	return opts, policy, sess
 }
 
+// fail reports a startup problem and exits with the usage status.
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "etcd-walker: "+format+"\n", args...)
+	os.Exit(2)
+}
+
 func main() {
 	f := registerFlags(flag.CommandLine)
 	flag.Parse()
@@ -254,18 +299,34 @@ func main() {
 		return
 	}
 
-	cfg, err := config.Load(*f.configPath)
+	path := *f.configPath
+	if path == "" {
+		p, err := config.Discover(os.Getenv)
+		if err != nil {
+			fail("cannot use config: %v", err)
+		}
+		path = p
+	}
+	cfg, err := config.Load(path)
 	if err != nil {
 		// Fail closed. A config that exists but cannot be read or parsed may be
 		// the one that sets read_only or protected_prefixes; carrying on with
 		// the defaults ran the session read-write and unprotected, behind a
 		// warning the TUI immediately painted over. A missing file is not an
 		// error (Load returns nil, nil), so the no-config case is unaffected.
-		fmt.Fprintf(os.Stderr, "etcd-walker: cannot use config: %v\n", err)
-		fmt.Fprintln(os.Stderr, "Fix or remove the file, or point -config at another one.")
-		os.Exit(2)
+		fail("cannot use config: %v\nFix or remove the file, or point -config at another one.", err)
+	}
+	cfg, notes, err := applyEnv(cfg, os.Getenv, f.host.set && f.host.value != "")
+	if err != nil {
+		fail("%v", err)
+	}
+	for _, n := range notes {
+		fmt.Fprintf(os.Stderr, "etcd-walker: %s\n", n)
 	}
 	opts, policy, sess := resolve(cfg, f)
+	if opts.Password, err = resolvePassword(opts, cfg, f, promptPassword); err != nil {
+		fail("%v", err)
+	}
 
 	log.SetOutput(os.Stderr)
 
@@ -286,10 +347,11 @@ func main() {
 		"dual_pane":   sess.dual,
 		"live":        sess.live,
 		"protected":   len(policy.ProtectedPrefixes),
-		"config":      *f.configPath,
+		"config":      path,
 	}).Debug("Starting etcd-walker")
 
 	ctrl := controller.NewController(opts, policy)
+	ctrl.SetTTLWarning(sess.ttlWarn)
 	ctrl.SetDualPane(sess.dual)
 	ctrl.SetLive(sess.live)
 	if err := ctrl.Run(); err != nil {

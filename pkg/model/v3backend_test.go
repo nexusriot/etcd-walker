@@ -697,7 +697,7 @@ func TestV3SearchByPath(t *testing.T) {
 		"/app/other":     "CONFIG in value",
 		"/app/.dir":      "",
 	})
-	nodes, truncated, err := b.search("/app", "CONFIG", false, 10, 0)
+	nodes, truncated, err := b.search("/app", substr("CONFIG"), false, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,7 +722,7 @@ func TestV3SearchInValues(t *testing.T) {
 		"/app/a": "the SECRET token",
 		"/app/b": "nothing",
 	})
-	nodes, _, err := b.search("/app", "secret", true, 10, 0)
+	nodes, _, err := b.search("/app", substr("secret"), true, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,7 +735,7 @@ func TestV3SearchTruncates(t *testing.T) {
 	b, _ := newTestBackend(map[string]string{
 		"/x/m1": "", "/x/m2": "", "/x/m3": "", "/x/m4": "",
 	})
-	nodes, truncated, err := b.search("/x", "m", false, 2, 0)
+	nodes, truncated, err := b.search("/x", substr("m"), false, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,7 +1299,7 @@ func TestV3SearchAtRevision(t *testing.T) {
 	seedHistory(kv, "/s/match-old", fakeRev{rev: 5, version: 1, value: "a"})
 	seedHistory(kv, "/s/match-new", fakeRev{rev: 40, version: 1, value: "b"})
 
-	nodes, _, err := b.search("/s", "match", false, 10, 20)
+	nodes, _, err := b.search("/s", substr("match"), false, 10, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1335,4 +1335,13 @@ func TestV3Revision(t *testing.T) {
 	if rev != fakeStoreRev {
 		t.Errorf("revision = %d, want %d", rev, fakeStoreRev)
 	}
+}
+
+// substr is the default matcher, for tests that drive a backend directly.
+func substr(q string) matcher {
+	m, err := newMatcher(q, MatchSubstring)
+	if err != nil {
+		panic(err)
+	}
+	return m
 }

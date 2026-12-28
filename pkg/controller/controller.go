@@ -57,7 +57,11 @@ type modelAPI interface {
 	RenameKey(oldKey, newKey string) error
 	CopyKey(src, dst string) error
 	CopyDir(srcDir, dstDir string) error
-	SearchAt(dir, query string, inValues bool, limit int, rev int64) ([]*model.Node, bool, error)
+	SearchAt(dir, query string, mode model.MatchMode, inValues bool, limit int, rev int64) ([]*model.Node, bool, error)
+	// RecentAt lists the most recently modified keys under dir, newest first.
+	RecentAt(dir string, limit int, rev int64) ([]*model.Node, bool, error)
+	// LeaseTTLs costs one small request per lease (expiry warnings).
+	LeaseTTLs(ids []int64) (map[int64]int64, error)
 	// DirSummaryAt counts a directory's children for the details pane with a
 	// bounded read (never the whole subtree).
 	DirSummaryAt(dir string, rev int64) (model.DirSummary, error)
@@ -212,6 +216,10 @@ type Controller struct {
 	// queue runs f on the UI goroutine. App.QueueUpdateDraw in production;
 	// tests substitute a synchronous call.
 	queue func(f func())
+	// leaseState drives the expiry warnings: see leases.go.
+	leaseState
+	// maxRequest is the request size the server accepts; 0 = not checked.
+	maxRequest int
 	// focusState coalesces details refreshes during cursor bursts (onFocus).
 	focusState
 }
@@ -301,6 +309,9 @@ type Node struct {
 	// v3 listings are keys-only, which makes a silently cached value actively
 	// dangerous — see DESIGN §12 B-7.
 	stale bool
+	// expires is when a key with a TTL but no lease (v2) runs out, reckoned
+	// from the TTL as last read. Leased keys are looked up by lease instead.
+	expires time.Time
 }
 
 func splitFunc(r rune) bool { return r == '/' }
@@ -361,6 +372,7 @@ func NewController(opts model.Options, policy Policy) *Controller {
 		startupErr:  err,
 		headerBase:  text,
 		headerColor: headerColor,
+		maxRequest:  opts.RequestLimit(),
 	}
 	controller.queue = func(f func()) { v.App.QueueUpdateDraw(f) }
 	controller.renderHeader()
@@ -369,7 +381,11 @@ func NewController(opts model.Options, policy Policy) *Controller {
 	// Every mutation goes through the journalling decorator, which is also
 	// what makes dry-run work — it records instead of writing.
 	if m != nil {
-		controller.model = newJournaling(m, controller.journal, policy.DryRun)
+		j := newJournaling(m, controller.journal, policy.DryRun)
+		if m.ProtocolVersion() == "v3" { // v2 is not subject to the limit
+			j.maxRequest = controller.maxRequest
+		}
+		controller.model = j
 	}
 	return controller
 }
@@ -570,6 +586,7 @@ func (c *Controller) makeNodeMap() error {
 		base := baseOf(n.Name)
 		mapKey := makeMapKey(base, n.IsDir)
 		cNode := Node{node: n}
+		cNode.noteTTL(time.Now())
 		m[mapKey] = &cNode
 		log.Debugf("added node %s -> base=%s key=%s isDir=%t", n.Name, base, mapKey, n.IsDir)
 	}
@@ -610,9 +627,17 @@ func (c *Controller) setStale(mapKey string, entry *Node, stale bool) {
 		return
 	}
 	entry.stale = stale
+	c.redrawRow(mapKey, entry)
+}
+
+// redrawRow re-renders one row of the active list in place.
+func (c *Controller) redrawRow(mapKey string, entry *Node) {
 	for i := 0; i < c.view.List.GetItemCount(); i++ {
 		if _, sec := c.view.List.GetItemText(i); sec == mapKey {
-			c.view.List.SetItemText(i, c.rowLabel(entry, displayName(baseOf(entry.node.Name), entry.node.IsDir)), mapKey)
+			label := c.rowLabel(entry, displayName(baseOf(entry.node.Name), entry.node.IsDir))
+			if old, _ := c.view.List.GetItemText(i); old != label {
+				c.view.List.SetItemText(i, label, mapKey)
+			}
 			return
 		}
 	}
@@ -633,6 +658,14 @@ func (c *Controller) rowLabel(entry *Node, display string) string {
 	label := prefix + tview.Escape(display)
 	if entry.stale {
 		return "[gray]" + label + "  (cached)[-]"
+	}
+	switch c.expiryOf(entry) {
+	case expiryGone:
+		return "[red]" + label + "  ⏳ expired[-]"
+	case expirySoon:
+		return "[red]" + label + "  ⏳ expiring[-]"
+	case expirySet:
+		return c.colorize(baseOf(n.Name), label+"  ⏳")
 	}
 	return c.colorize(baseOf(n.Name), label)
 }
@@ -736,6 +769,7 @@ func (c *Controller) renderList() []string {
 	}
 
 	c.ordered = display
+	c.watchLeases(c.active)
 	return display
 }
 
@@ -805,8 +839,10 @@ func (c *Controller) fillDetailsKnown(mapKey string, known *model.Node) {
 		default:
 			n = fresh
 			val.node = fresh
+			c.noteFreshTTL(val)
 		}
 		c.setStale(mapKey, val, refreshErr != nil)
+		c.redrawRow(mapKey, val)
 		if refreshErr != nil {
 			fmt.Fprintf(c.view.Details, "[red]⚠ cached — could not refresh from the server[-]\n")
 			fmt.Fprintf(c.view.Details, "[red]  %s[-]\n", tview.Escape(refreshErr.Error()))
@@ -834,11 +870,15 @@ func (c *Controller) fillDetailsKnown(mapKey string, known *model.Node) {
 		size, lines, printable := valueStats(n.Value)
 
 		fmt.Fprintf(c.view.Details, "\n[::b]Value info[::-]\n")
-		fmt.Fprintf(c.view.Details, "  [green]Size:[-] %d bytes\n", size)
+		fmt.Fprintf(c.view.Details, "  [green]Size:[-] %d bytes%s\n", size, c.sizeNote(n.Name, size))
 		fmt.Fprintf(c.view.Details, "  [green]Lines:[-] %d\n", lines)
 		fmt.Fprintf(c.view.Details, "  [green]SHA-256:[-] %s\n", shortHash(n.Value))
 		if n.TTL > 0 {
-			fmt.Fprintf(c.view.Details, "  [green]TTL:[-] %s\n", formatTTL(n.TTL))
+			warn := ""
+			if c.expiryOf(val) == expirySoon {
+				warn = " [red]expiring soon[-]"
+			}
+			fmt.Fprintf(c.view.Details, "  [green]TTL:[-] %s%s\n", formatTTL(n.TTL), warn)
 		} else {
 			fmt.Fprintf(c.view.Details, "  [green]TTL:[-] none\n")
 		}
@@ -1165,6 +1205,10 @@ func (c *Controller) setInput() {
 			return c.copyPath()
 		case tcell.KeyCtrlY:
 			return c.copyValue()
+		case tcell.KeyCtrlX:
+			return c.copyAsPut()
+		case tcell.KeyCtrlK:
+			return c.showRecent()
 		case tcell.KeyCtrlS:
 			return c.search()
 		case tcell.KeyCtrlF:
@@ -1274,6 +1318,7 @@ func (c *Controller) Up() {
 func (c *Controller) Stop() {
 	log.Debugf("exit...")
 	c.stopLive()
+	c.stopLeases()
 	c.view.App.Stop()
 }
 
@@ -1474,7 +1519,7 @@ func (c *Controller) create() *tcell.EventKey {
 				return
 			}
 			if err != nil {
-				c.error("Error creating node", err, false)
+				c.error("Error creating node", c.explainSize(err, len(value)), false)
 				return
 			}
 			// If underscore-prefixed, inject so it shows even in v2
@@ -1737,8 +1782,16 @@ func (c *Controller) openValueEditor(val *Node, base *model.Node, initial string
 		ta.SetDisabled(true)
 	}
 
+	note := ""
+	retitle := func() {
+		ta.SetTitle(view.EditorTitle(title + c.sizeNote(val.node.Name, ta.GetTextLength()) + note))
+	}
+	ta.SetChangedFunc(func() { note = ""; retitle() })
+	retitle()
+
 	// Inside editor:
 	//   Ctrl+S = save
+	//   Ctrl+P / Ctrl+T = pretty-print / minify JSON
 	//   Esc / Ctrl+Q = cancel
 	ta.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
 		switch ev.Key() {
@@ -1748,13 +1801,33 @@ func (c *Controller) openValueEditor(val *Node, base *model.Node, initial string
 			// Leave the editor before the guard: a confirmation modal cannot
 			// show over the full-screen editor root.
 			c.view.CloseEditor()
-			c.guarded(guard{
-				action: "save",
-				paths:  []string{val.node.Name},
-				do:     func() { c.saveValue(val, base, value) },
-				// Declining the confirmation must not cost the user their edit.
-				onCancel: func() { c.openValueEditor(val, base, value) },
-			})
+			save := func() {
+				c.guarded(guard{
+					action: "save",
+					paths:  []string{val.node.Name},
+					do:     func() { c.saveValue(val, base, value) },
+					// Declining the confirmation must not cost the user their edit.
+					onCancel: func() { c.openValueEditor(val, base, value) },
+				})
+			}
+			if err := brokenJSON(base.Value, value); err != nil && !viewOnly {
+				c.confirmBrokenJSON(err, save, func() { c.openValueEditor(val, base, value) })
+				return nil
+			}
+			save()
+			return nil
+
+		case tcell.KeyCtrlP, tcell.KeyCtrlT:
+			text := ta.GetText()
+			out, err := reformatJSON(text, ev.Key() == tcell.KeyCtrlP)
+			if err != nil {
+				note = " [red]not JSON: " + tview.Escape(err.Error()) + "[-] "
+				retitle()
+				return nil
+			}
+			if out != text {
+				ta.Replace(0, len(text), out) // undoable with Ctrl+Z
+			}
 			return nil
 
 		case tcell.KeyEsc, tcell.KeyCtrlQ:
@@ -1783,7 +1856,7 @@ func (c *Controller) saveValue(val *Node, base *model.Node, value string) {
 		// The editor is already closed. A failed save (timeout, dropped
 		// connection, permission denied) must not also cost the user what
 		// they typed: dismissing the error reopens the editor with it.
-		c.errorThen("Failed to save value — your text is kept", err, func() {
+		c.errorThen("Failed to save value — your text is kept", c.explainSize(err, len(value)), func() {
 			c.openValueEditor(val, base, value)
 		})
 		return
@@ -1862,7 +1935,7 @@ func (c *Controller) conflictChoice(val *Node, base *model.Node, mine string, ce
 			return
 		}
 		if err != nil {
-			c.errorThen("Failed to recreate — your text is kept", err, func() {
+			c.errorThen("Failed to recreate — your text is kept", c.explainSize(err, len(mine)), func() {
 				c.openValueEditor(val, base, mine)
 			})
 			return
@@ -2358,7 +2431,15 @@ func (c *Controller) jump() *tcell.EventKey {
 
 // navigateTo moves the browser to a node: into it when it is a directory,
 // otherwise to its parent with the cursor on the key itself.
-func (c *Controller) navigateTo(nd *model.Node) {
+//
+// nd must be the node as just read: the details are drawn from it.
+func (c *Controller) navigateTo(nd *model.Node) { c.visit(nd, nd) }
+
+// visit is navigateTo for a node that may be only a listing entry. known, when
+// not nil, is the node with its value; otherwise the key is read. Picker rows
+// come from keys-only reads, and drawing one as if it were complete showed an
+// empty value (and Ctrl+Y copied it).
+func (c *Controller) visit(nd, known *model.Node) {
 	// Only inject what a listing genuinely hides — etcd v2 omits
 	// underscore-prefixed keys, which is the sole reason the injected cache
 	// exists. Injecting every jump/find target left the entry in the cache for
@@ -2393,7 +2474,7 @@ func (c *Controller) navigateTo(nd *model.Node) {
 		if v == base {
 			c.view.List.SetCurrentItem(i + 1) // +1 for [..]
 			c.quietDetails = false
-			c.fillDetailsKnown(currentMapKeyOf(c.view.List), nd)
+			c.fillDetailsKnown(currentMapKeyOf(c.view.List), known)
 			return
 		}
 	}
@@ -2406,7 +2487,7 @@ func (c *Controller) navigateTo(nd *model.Node) {
 // stays responsive; the picker title says when the cap was hit.
 const searchLimit = 500
 
-// findRecursive prompts for a substring and searches every key under the
+// findRecursive prompts for a substring, glob or regular expression and searches every key under the
 // current directory (paths, optionally values too), then shows the matches
 // in a picker; choosing one navigates to it.
 func (c *Controller) findRecursive() *tcell.EventKey {
@@ -2414,11 +2495,13 @@ func (c *Controller) findRecursive() *tcell.EventKey {
 	form.AddButton("Search", func() {
 		query := strings.TrimSpace(form.GetFormItem(0).(*tview.InputField).GetText())
 		inValues := form.GetFormItem(1).(*tview.Checkbox).IsChecked()
+		// The dropdown lists the modes in MatchMode order.
+		mode, _ := form.GetFormItem(2).(*tview.DropDown).GetCurrentOption()
 		c.view.Pages.RemovePage("modal")
 		if query == "" {
 			return
 		}
-		nodes, truncated, err := c.model.SearchAt(c.currentDir, query, inValues, searchLimit, c.rev)
+		nodes, truncated, err := c.model.SearchAt(c.currentDir, query, model.MatchMode(mode), inValues, searchLimit, c.rev)
 		if err != nil {
 			c.error("Search failed", err, false)
 			return
@@ -2432,7 +2515,7 @@ func (c *Controller) findRecursive() *tcell.EventKey {
 	form.AddButton("Cancel", func() {
 		c.view.Pages.RemovePage("modal")
 	})
-	c.view.Pages.AddPage("modal", c.view.ModalEdit(form, 60, 9), true, true)
+	c.view.Pages.AddPage("modal", c.view.ModalEdit(form, 60, 11), true, true)
 	return nil
 }
 
@@ -2446,7 +2529,7 @@ func (c *Controller) showFindResults(query string, nodes []*model.Node, truncate
 		nd := nd
 		results.AddItem(tview.Escape(nd.Name), "", 0, func() {
 			c.view.Pages.RemovePage("modal")
-			c.navigateTo(nd)
+			c.visit(nd, nil)
 		})
 	}
 	results.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {

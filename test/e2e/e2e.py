@@ -105,13 +105,13 @@ def wipe():
 # ---------- tmux helpers ---------------------------------------------------
 
 class TUI:
-    def __init__(self, args, name="ew", w=200, h=50):
+    def __init__(self, args, name="ew", w=200, h=50, env="", config="-config /nonexistent"):
         self.name = name
         sh(f"tmux -L {SOCK} kill-session -t {name} 2>/dev/null", check=False)
         # In the run's state dir (a temp dir under run.sh), not the source tree.
         self.err = os.path.join(STATE, f"{name}.stderr")
-        cmd = (f"cd {HERE} && ETCD_WALKER_STATE_DIR={STATE} "
-               f"{BIN} -config /nonexistent {args} 2>{self.err}")
+        cmd = (f"cd {HERE} && ETCD_WALKER_STATE_DIR={STATE} {env} "
+               f"{BIN} {config} {args} 2>{self.err}")
         sh(f"tmux -L {SOCK} new-session -d -s {name} -x {w} -y {h} {shlex.quote(cmd)}")
         time.sleep(0.8)
 
@@ -2086,6 +2086,150 @@ for _p in ("v3", "v2"):
     ]
 
 
+# ---------- startup sources, expiry marks, recent/find, editor helpers -------
+
+def sc_env_and_user_config():
+    """No flags at all: the endpoint from etcdctl's variable, the rest from the
+    user's own config; and a named config that is missing stops the start."""
+    wipe()
+    v3put("/env-key", "1")
+    xdg = os.path.join(STATE, "xdg")
+    os.makedirs(os.path.join(xdg, "etcd-walker"), exist_ok=True)
+    with open(os.path.join(xdg, "etcd-walker", "config.json"), "w") as f:
+        json.dump({"host": "203.0.113.1", "protocol": "v3", "read_only": True}, f)
+    t = TUI("", env=f"XDG_CONFIG_HOME={xdg} ETCDCTL_ENDPOINTS=http://127.0.0.1:{V3}", config="")
+    try:
+        t.wait("env-key")
+        t.wait("[READ-ONLY]")
+    finally:
+        t.stop()
+    r = subprocess.run(f"ETCD_WALKER_CONFIG={xdg}/nope.json {BIN}", shell=True, capture_output=True, text=True)
+    assert r.returncode == 2 and "ETCD_WALKER_CONFIG" in r.stderr, r
+
+
+def sc_password_sources():
+    pw = os.path.join(STATE, "pw")
+    with open(pw, "w") as f:
+        f.write("rootpw\n")
+    base = f"-port {AUTH} -protocol v3"
+    for args, env in ((f"-username root -password-file {pw}", ""),
+                      ("", "ETCDCTL_USER=root:rootpw"),
+                      ("-username root", "ETCD_WALKER_PASSWORD=rootpw")):
+        t = TUI(f"{base} {args}", env=env)
+        try:
+            t.wait("Auth: ON", timeout=10)
+            assert "invalid" not in t.screen(), t.screen()
+        finally:
+            t.stop()
+    # The prompt goes to stderr, which TUI captures in a file; what is typed
+    # must not be echoed.
+    t = TUI(f"{base} -username root")
+    try:
+        assert "Password for etcd user root" in open(t.err).read()
+        t.type("rootpw")
+        assert "rootpw" not in t.screen(), t.screen()
+        t.keys("Enter")
+        t.wait("Auth: ON", timeout=10)
+    finally:
+        t.stop()
+
+
+def sc_expiry_marks():
+    wipe()
+    near = ctl(V3, "lease", "grant", "25").split()[1]
+    far = ctl(V3, "lease", "grant", "3600").split()[1]
+    ctl(V3, "put", "/m/near", "x", f"--lease={near}")
+    ctl(V3, "put", "/m/far", "x", f"--lease={far}")
+    v3put("/m/plain", "x")
+    t = TUI(f"-port {V3} -protocol v3 -ttl-warning 20")
+    def row(k):
+        return next(l[:78] for l in t.screen().splitlines() if l[2:].startswith("   " + k))
+    try:
+        goto(t, "/m/")
+        t.wait("near")
+        assert "⏳" in row("far") and "expir" not in row("far"), t.screen()
+        assert "⏳" not in row("plain"), t.screen()
+        # Not touched again: the row has to turn by itself, first when it
+        # enters the window and then when the server drops the lease.
+        t.wait("expiring", timeout=20)
+        t.wait("expired", timeout=40)
+        assert "expir" not in row("far"), t.screen()
+    finally:
+        t.stop()
+
+
+def sc_recent_and_find(proto):
+    wipe()
+    for k in ("/r/old", "/r/sub/mid.json", "/r/new.json"):
+        put(proto, k, "value-of-" + k)
+    t = TUI(f"-port {port_of(proto)} -protocol {proto}")
+    try:
+        goto(t, "/r/")
+        t.keys("C-k", delay=0.8)
+        s = t.wait("recently modified under /r/")
+        assert s.index("/r/new.json") < s.index("/r/sub/mid.json") < s.index("/r/old"), s
+        t.keys("Down", "Enter", delay=0.6)
+        t.wait("[ /r/sub/ ]")
+        t.wait("value-of-/r/sub/mid.json")      # read, not the empty listing entry
+        goto(t, "/r/")
+        t.keys("C-f", delay=0.6)
+        t.type("*.json")
+        t.keys("Tab", "Tab", "Enter", "Down", "Enter", "Tab", "Enter", delay=0.4)
+        s = t.wait('2 matches for "*.json"')
+        t.keys("Escape")
+    finally:
+        t.stop()
+
+
+def sc_json_editor(proto):
+    wipe()
+    put(proto, "/j", '{"a":1}')
+    t = TUI(f"-port {port_of(proto)} -protocol {proto}")
+    try:
+        select(t, "/j")
+        edit_value(t, "x")
+        t.keys("C-s", delay=0.6)
+        t.wait("not valid JSON")
+        assert get(proto, "/j") == '{"a":1}'
+        t.keys("Enter", delay=0.6)              # keep editing
+        t.wait("Edit (multiline)")
+        t.keys("End", "BSpace", "C-p", delay=0.4)
+        t.keys("C-s", delay=0.8)
+        assert get(proto, "/j") == '{\n  "a": 1\n}', repr(get(proto, "/j"))
+        t.keys("C-x", delay=0.6)
+        t.wait("etcdctl command copied")
+    finally:
+        t.stop()
+
+
+def sc_size_guard():
+    wipe()
+    v3put("/s", "x" * 90)
+    t = TUI(f"-port {V3} -protocol v3 -max-request-bytes 100")
+    try:
+        select(t, "/s")
+        t.wait("92% of the request limit")
+        edit_value(t, "y" * 20)
+        t.wait("over the 100 byte request limit")
+        t.keys("C-s", delay=0.8)
+        t.wait("your text is kept")
+        assert v3get("/s") == "x" * 90
+        t.keys("Enter", delay=0.6)
+        t.wait("y" * 20)
+        t.keys("Escape")
+    finally:
+        t.stop()
+
+
+FEATURES = [
+    ("env-config", sc_env_and_user_config),
+    ("password-sources", sc_password_sources),
+    ("expiry-marks", sc_expiry_marks),
+    ("size-guard", sc_size_guard),
+] + [(f"{n}-{p}", lambda f=f, p=p: f(p)) for p in ("v3", "v2")
+     for n, f in (("recent-find", sc_recent_and_find), ("json-editor", sc_json_editor))]
+
+
 SCENARIOS = [
     ("version-flag", sc_version),
     ("header-v3", lambda: sc_header_version(V3, "v3")),
@@ -2110,7 +2254,7 @@ SCENARIOS += [
     ("unreachable", sc_unreachable),
     ("v2-ttl-expiry", sc_v2_ttl_expiry),
     ("v3-lease-expiry", sc_v3_lease_expiry),
-] + ROUND2 + ROUND3 + GAPS + REVIEW + FAULTS + ROUNDB + VPS
+] + ROUND2 + ROUND3 + GAPS + REVIEW + FAULTS + ROUNDB + VPS + FEATURES
 
 
 def ensure_auth():

@@ -66,9 +66,18 @@ func (r *recordingBackend) renameKey(o, n string) error {
 }
 func (r *recordingBackend) copyKey(s, d string) error { r.note("copyKey", s, d); return nil }
 func (r *recordingBackend) copyDir(s, d string) error { r.note("copyDir", s, d); return nil }
-func (r *recordingBackend) search(dir, q string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
-	r.note("search", dir, q, inValues, limit, rev)
+func (r *recordingBackend) search(dir string, m matcher, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
+	// A matcher holds funcs, which do not compare: note what it does instead.
+	r.note("search", dir, m.key("/a/Q"), inValues, limit, rev)
 	return nil, false, nil
+}
+func (r *recordingBackend) recent(dir string, limit int, rev int64) ([]*Node, bool, error) {
+	r.note("recent", dir, limit, rev)
+	return nil, false, nil
+}
+func (r *recordingBackend) leaseTTLs(ids []int64) (map[int64]int64, error) {
+	r.note("leaseTTLs", ids)
+	return nil, nil
 }
 func (r *recordingBackend) history(key string, limit int) ([]*Revision, bool, error) {
 	r.note("history", key, limit)
@@ -112,7 +121,7 @@ func TestModelDelegatesToBackend(t *testing.T) {
 		{"CopyKey", func(m *Model) { m.CopyKey("/a", "/b") }, "copyKey", []interface{}{"/a", "/b"}},
 		{"CopyDir", func(m *Model) { m.CopyDir("/a", "/b") }, "copyDir", []interface{}{"/a", "/b"}},
 		{"Export", func(m *Model) { m.Export("/d") }, "export", []interface{}{"/d", int64(0)}},
-		{"Search", func(m *Model) { m.Search("/d", "q", true, 5) }, "search", []interface{}{"/d", "q", true, 5, int64(0)}},
+		{"Search", func(m *Model) { m.Search("/d", "q", true, 5) }, "search", []interface{}{"/d", true, true, 5, int64(0)}},
 		{"History", func(m *Model) { m.History("/k", 9) }, "history", []interface{}{"/k", 9}},
 		{"ProtocolVersion", func(m *Model) { m.ProtocolVersion() }, "proto", nil},
 		{"Watch", func(m *Model) { m.Watch(context.Background(), "/d") }, "watch", []interface{}{"/d"}},
@@ -122,7 +131,9 @@ func TestModelDelegatesToBackend(t *testing.T) {
 		{"LsAt", func(m *Model) { m.LsAt("/d", 42) }, "ls", []interface{}{"/d", int64(42)}},
 		{"GetAt", func(m *Model) { m.GetAt("/k", 42) }, "get", []interface{}{"/k", int64(42)}},
 		{"ExportAt", func(m *Model) { m.ExportAt("/d", 42) }, "export", []interface{}{"/d", int64(42)}},
-		{"SearchAt", func(m *Model) { m.SearchAt("/d", "q", true, 5, 42) }, "search", []interface{}{"/d", "q", true, 5, int64(42)}},
+		{"SearchAt", func(m *Model) { m.SearchAt("/d", "Q$", MatchRegex, true, 5, 42) }, "search", []interface{}{"/d", true, true, 5, int64(42)}},
+		{"RecentAt", func(m *Model) { m.RecentAt("/d", 5, 42) }, "recent", []interface{}{"/d", 5, int64(42)}},
+		{"LeaseTTLs", func(m *Model) { m.LeaseTTLs([]int64{7}) }, "leaseTTLs", []interface{}{[]int64{7}}},
 		{"Revision", func(m *Model) { m.Revision() }, "revision", nil},
 	}
 	for _, tc := range cases {
@@ -180,3 +191,11 @@ type failingBackend struct {
 func (f *failingBackend) set(string, string) error         { return f.err }
 func (f *failingBackend) del(string) error                 { return f.err }
 func (f *failingBackend) get(string, int64) (*Node, error) { return nil, f.err }
+
+func TestHostPort(t *testing.T) {
+	for host, want := range map[string]string{"h": "h:1", "::1": "[::1]:1", "[::1]": "[::1]:1"} {
+		if got := (Options{Host: host, Port: "1"}).hostPort(); got != want {
+			t.Errorf("%s -> %s", host, got)
+		}
+	}
+}

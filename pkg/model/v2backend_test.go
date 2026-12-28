@@ -210,7 +210,7 @@ func TestV2Search(t *testing.T) {
 	b := &v2Backend{api: fake, timeout: time.Second}
 
 	// Path search, case-insensitive; value-only matches excluded.
-	nodes, truncated, err := b.search("/", "CONFIG", false, 10, 0)
+	nodes, truncated, err := b.search("/", substr("CONFIG"), false, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestV2Search(t *testing.T) {
 	}
 
 	// Value search picks up /other too.
-	nodes, _, err = b.search("/", "config", true, 10, 0)
+	nodes, _, err = b.search("/", substr("config"), true, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestV2Search(t *testing.T) {
 	}
 
 	// Truncation honors the limit.
-	nodes, truncated, err = b.search("/", "config", true, 1, 0)
+	nodes, truncated, err = b.search("/", substr("config"), true, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestV2RefusesRevisionReads(t *testing.T) {
 	if _, err := b.export("/", 5); err == nil {
 		t.Error("export at a revision should fail on v2")
 	}
-	if _, _, err := b.search("/", "q", false, 10, 5); err == nil {
+	if _, _, err := b.search("/", substr("q"), false, 10, 5); err == nil {
 		t.Error("search at a revision should fail on v2")
 	}
 	if _, err := b.revision(); err == nil {

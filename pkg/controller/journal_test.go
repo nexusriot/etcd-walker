@@ -198,8 +198,8 @@ func TestModelAPISurfaceIsJournalled(t *testing.T) {
 	iface := reflect.TypeOf((*modelAPI)(nil)).Elem()
 
 	// ExportForDelete is a promoted read. DelDirAt is a journalled write.
-	// DirSummaryAt (directory details) is a promoted read too.
-	const knownMethods = 25
+	// DirSummaryAt (directory details), RecentAt and LeaseTTLs are promoted reads too.
+	const knownMethods = 27
 	if got := iface.NumMethod(); got != knownMethods {
 		t.Fatalf("modelAPI has %d methods, expected %d — if you added one, decide "+
 			"whether it mutates: mutators must be overridden in journaling (and "+

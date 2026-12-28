@@ -81,3 +81,42 @@ func TestLoadSafetyDefaults(t *testing.T) {
 		t.Errorf("unexpected safety defaults: %+v", cfg)
 	}
 }
+
+func TestDiscover(t *testing.T) {
+	dir := t.TempDir()
+	write := func(parts ...string) string {
+		p := filepath.Join(append([]string{dir}, parts...)...)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	named := write("named.json")
+	xdg := write("xdg", "etcd-walker", "config.json")
+	home := write("home", ".config", "etcd-walker", "config.json")
+	empty := filepath.Join(dir, "empty")
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"variable first", map[string]string{EnvPath: named, "XDG_CONFIG_HOME": filepath.Join(dir, "xdg")}, named},
+		{"then XDG", map[string]string{"XDG_CONFIG_HOME": filepath.Join(dir, "xdg"), "HOME": filepath.Join(dir, "home")}, xdg},
+		{"~/.config without XDG", map[string]string{"HOME": filepath.Join(dir, "home")}, home},
+		{"relative XDG is ignored", map[string]string{"XDG_CONFIG_HOME": "xdg", "HOME": filepath.Join(dir, "home")}, home},
+		{"system-wide last", map[string]string{"XDG_CONFIG_HOME": empty, "HOME": empty}, DefaultPath},
+	} {
+		got, err := Discover(func(k string) string { return tc.env[k] })
+		if err != nil || got != tc.want {
+			t.Errorf("%s: %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+	// Named but missing: falling through could skip the file that sets read_only.
+	if _, err := Discover(func(k string) string { return map[string]string{EnvPath: empty}[k] }); err == nil {
+		t.Error("a missing $ETCD_WALKER_CONFIG must be an error")
+	}
+}

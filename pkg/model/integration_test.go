@@ -432,7 +432,7 @@ func TestIntegrationReadsAtPastRevision(t *testing.T) {
 		t.Errorf("export at rev %d includes a later key: %v", before, exported)
 	}
 
-	found, _, err := m.SearchAt(p, "doomed", false, 10, before)
+	found, _, err := m.SearchAt(p, "doomed", MatchSubstring, false, 10, before)
 	if err != nil {
 		t.Fatal(err)
 	}

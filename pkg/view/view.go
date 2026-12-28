@@ -230,12 +230,13 @@ func (v *View) NewTTLForm(header string, current string) *tview.Form {
 	return form
 }
 
-// NewFindForm builds the recursive-search form: substring input plus a
-// checkbox to also match inside values.
+// NewFindForm builds the recursive-search form: the query, a checkbox to also
+// match inside values, and how to read the query (in model.MatchMode order).
 func (v *View) NewFindForm(header string) *tview.Form {
 	form := tview.NewForm().
-		AddInputField("Find (substring, case-insensitive)", "", 20, nil, nil).
-		AddCheckbox("Also search in values", false, func(checked bool) {})
+		AddInputField("Find (case-insensitive)", "", 30, nil, nil).
+		AddCheckbox("Also search in values", false, func(checked bool) {}).
+		AddDropDown("Match as", []string{"substring", "glob (* ** ? [a-z])", "regex"}, 0, nil)
 	form.SetBorder(true)
 	form.SetTitle(header)
 	form.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
@@ -354,6 +355,7 @@ func (v *View) NewHotkeysModal() *tview.TextView {
   Ctrl+J        Jump to key/dir (dir ends with '/')
   Ctrl+P        Copy path (key/dir)
   Ctrl+Y        Copy key value
+  Ctrl+X        Copy the key as an etcdctl put command
   Ctrl+W        Export all keys under current dir to JSON
   Ctrl+O        Import keys from a JSON file (file browser)
   Ctrl+A        Session journal: what this session changed,
@@ -376,11 +378,18 @@ func (v *View) NewHotkeysModal() *tview.TextView {
   F6            Move the selected entry to the other pane
 [::b]Search[::-]
   /, Ctrl+S     Search by name (in current level)
-  Ctrl+F        Find recursively (paths, optionally values)
+  Ctrl+F        Find recursively (paths, optionally values;
+                substring, glob or regex)
+  Ctrl+K        Recently modified keys under current dir
 [::b]Editor[::-]
   Ctrl+S        Save (refused if the key changed on the
                 server meanwhile: diff/overwrite/reload)
+  Ctrl+P        Pretty-print JSON
+  Ctrl+T        Minify JSON
   Esc/Ctrl+Q    Cancel/Cancel+Quit
+[::b]Listing marks[::-]
+  ⏳            The key has a TTL; red when it is about
+                to expire (-ttl-warning) or already has
 [::b]Misc[::-]
   Ctrl+H        This help
   Ctrl+Q        Quit
@@ -446,8 +455,20 @@ func (v *View) NewMultilineEditor(title, initial string) *tview.TextArea {
 		SetText(initial, false). // false -> caret at beginning (first line)
 		SetPlaceholder("")
 	ta.SetBorder(true).
-		SetTitle(title + "  [Ctrl+S=Save | Esc=Cancel]")
+		SetTitle(EditorTitle(title))
 	return ta
+}
+
+// EditorTitle appends the editor's key hints to title.
+func EditorTitle(title string) string {
+	return title + " [Ctrl+S=Save | Esc=Cancel | ^P/^T=JSON]"
+}
+
+// NewBrokenJSONQ warns that a value about to be saved is not valid JSON.
+func (v *View) NewBrokenJSONQ(details string) *tview.Modal {
+	m := tview.NewModal()
+	m.SetText(details).AddButtons([]string{"keep editing", "save anyway"})
+	return m
 }
 
 // OpenEditor replaces the Frame with a full-screen editor (hides bottom legend).

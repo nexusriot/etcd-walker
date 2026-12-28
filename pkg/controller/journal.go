@@ -99,7 +99,11 @@ func putScript(key, value string) string {
 		return fmt.Sprintf("# put %s — %d bytes of binary/control data, supply the value separately",
 			shellQuote(key), len(value))
 	}
-	return fmt.Sprintf("etcdctl put %s %s", shellQuote(key), shellQuote(value))
+	sep := ""
+	if strings.HasPrefix(value, "-") {
+		sep = "-- " // or etcdctl takes the value for a flag
+	}
+	return fmt.Sprintf("etcdctl put %s %s%s", shellQuote(key), sep, shellQuote(value))
 }
 
 // journaling wraps a modelAPI so every successful mutation is recorded, and —
@@ -117,6 +121,9 @@ type journaling struct {
 	modelAPI
 	j      *Journal
 	dryRun bool
+	// maxRequest is the server's request size limit; 0 = not checked. The check
+	// sits here so a rehearsal refuses what the real run would.
+	maxRequest int
 }
 
 func newJournaling(m modelAPI, j *Journal, dryRun bool) *journaling {
@@ -136,6 +143,9 @@ func (w *journaling) apply(do func() error, summary string, script ...string) er
 }
 
 func (w *journaling) Set(key, value string) error {
+	if err := w.fits(key, value); err != nil {
+		return err
+	}
 	return w.apply(func() error { return w.modelAPI.Set(key, value) },
 		fmt.Sprintf("set %s (%d bytes)", key, len(value)),
 		putScript(key, value))
@@ -149,6 +159,9 @@ func (w *journaling) SetTTLAt(key, value string, ttlSeconds, leaseID, expectModR
 }
 
 func (w *journaling) SetKeepTTL(key, value string, leaseID, ttlSeconds, expectModRev int64) error {
+	if err := w.fits(key, value); err != nil {
+		return err
+	}
 	summary := fmt.Sprintf("edit %s (%d bytes)", key, len(value))
 	script := putScript(key, value)
 	if leaseID != 0 {
@@ -163,6 +176,9 @@ func (w *journaling) SetKeepTTL(key, value string, leaseID, ttlSeconds, expectMo
 // Create is journalled like Set / MkDir. A rehearsal performs no write, so it
 // reads the path itself: dry-run must still refuse what the real run would.
 func (w *journaling) Create(path, value string, isDir bool) error {
+	if err := w.fits(path, value); err != nil {
+		return err
+	}
 	if err := w.rehearseFreeTarget(path); err != nil {
 		return err
 	}
@@ -252,6 +268,13 @@ func (w *journaling) Import(items map[string]string, overwrite bool) (int, int, 
 		keys = append(keys, k)
 	}
 	sort.Strings(keys) // map order is random; a journal must be reproducible
+	for _, k := range keys {
+		// Before anything is written: an import stopped halfway by one
+		// oversized value would leave the rest unapplied.
+		if err := w.fits(k, items[k]); err != nil {
+			return 0, 0, err
+		}
+	}
 
 	script := make([]string, 0, len(keys)+1)
 	mode := "skipping existing keys"

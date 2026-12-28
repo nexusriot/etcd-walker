@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	// DefaultPath is where we try to read config from.
+	// DefaultPath is the system-wide config, tried last (see Discover).
 	DefaultPath = "/etc/etcd-walker/config.json"
+	// EnvPath names the variable that points at a config file.
+	EnvPath = "ETCD_WALKER_CONFIG"
 )
 
 // Config describes what can be set in JSON config.
@@ -20,6 +22,9 @@ type Config struct {
 	Debug    bool   `json:"debug"`
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// PasswordFile holds the password instead of the config itself. Setting
+	// both is an error: which one wins would be a guess.
+	PasswordFile string `json:"password_file"`
 
 	// TLS options (v3 only)
 	TLSEnabled    bool   `json:"tls_enabled"`
@@ -52,6 +57,55 @@ type Config struct {
 
 	// Live starts with live refresh on: panes re-list as the cluster changes.
 	Live bool `json:"live"`
+
+	// TTLWarningSeconds highlights keys expiring within this many seconds. A
+	// pointer because the default is not zero: 0 turns the warnings off.
+	TTLWarningSeconds *int `json:"ttl_warning_seconds"`
+
+	// MaxRequestBytes is the server's --max-request-bytes (0 = etcd's default).
+	MaxRequestBytes int `json:"max_request_bytes"`
+}
+
+// Discover returns the config file to use when -config was not given:
+// $ETCD_WALKER_CONFIG, then the user's own file, then the system-wide one. The
+// first that exists is used alone; files are never merged.
+//
+// A file named by the variable must exist. It was asked for by name, and it may
+// be the one that sets read_only, so falling through to another file (or to
+// the defaults) would be the unsafe guess.
+func Discover(getenv func(string) string) (string, error) {
+	if p := getenv(EnvPath); p != "" {
+		if _, err := os.Stat(p); err != nil {
+			return "", fmt.Errorf("%s: %w", EnvPath, err)
+		}
+		return p, nil
+	}
+	if p := userPath(getenv); p != "" {
+		// Anything but "not there" (permission denied, say) selects the file,
+		// so Load reports it instead of it being skipped unnoticed.
+		if _, err := os.Stat(p); err == nil || !os.IsNotExist(err) {
+			return p, nil
+		}
+	}
+	return DefaultPath, nil
+}
+
+// userPath is $XDG_CONFIG_HOME/etcd-walker/config.json, with ~/.config standing
+// in when the variable is unset or relative (the XDG spec says to ignore that).
+func userPath(getenv func(string) string) string {
+	dir := getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(dir) {
+		home := getenv("HOME")
+		if home == "" {
+			h, err := os.UserHomeDir()
+			if err != nil {
+				return ""
+			}
+			home = h
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "etcd-walker", "config.json")
 }
 
 // Load tries to read and unmarshal config from the given path.

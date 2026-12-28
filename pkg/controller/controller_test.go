@@ -49,6 +49,12 @@ type fakeModel struct {
 	searchHits     []*model.Node
 	searchTrunc    bool
 	searchErr      error
+	searchMode     model.MatchMode
+	recent         []*model.Node
+	recentMore     bool
+	leaseTTLs      map[int64]int64
+	leaseErr       error
+	leaseAsked     [][]int64
 	watchDirs      []string
 	watchChans     map[string]chan model.WatchEvent
 	pingErr        error
@@ -244,10 +250,19 @@ func (f *fakeModel) Import(items map[string]string, o bool) (int, int, error) {
 	f.note("import %d %v", len(items), o)
 	return len(items), 0, nil
 }
-func (f *fakeModel) SearchAt(dir, q string, inValues bool, _ int, rev int64) ([]*model.Node, bool, error) {
+func (f *fakeModel) SearchAt(dir, q string, mode model.MatchMode, inValues bool, _ int, rev int64) ([]*model.Node, bool, error) {
 	f.readRevs = append(f.readRevs, rev)
+	f.searchMode = mode
 	f.note("search %s %s %v", dir, q, inValues)
 	return f.searchHits, f.searchTrunc, f.searchErr
+}
+func (f *fakeModel) RecentAt(_ string, _ int, rev int64) ([]*model.Node, bool, error) {
+	f.readRevs = append(f.readRevs, rev)
+	return f.recent, f.recentMore, nil
+}
+func (f *fakeModel) LeaseTTLs(ids []int64) (map[int64]int64, error) {
+	f.leaseAsked = append(f.leaseAsked, ids)
+	return f.leaseTTLs, f.leaseErr
 }
 func (f *fakeModel) History(key string, limit int) ([]*model.Revision, bool, error) {
 	f.histCalls++
@@ -290,9 +305,11 @@ func newTestController(m modelAPI) *Controller {
 		paneState: newPaneState(),
 		inactive:  newPaneState(),
 		injected:  make(map[string]map[string]*model.Node),
-		// Synchronous: the live-mode tests deliver watch events by hand and
-		// want their effect visible as soon as onWatch returns.
-		queue: func(f func()) { f() },
+		// There is no event loop to hand work to. Running it on the caller's
+		// goroutine would let a timer left over from one test touch its
+		// controller while (or after) the test uses it; a test that wants
+		// queued work sets its own queue and drains it.
+		queue: func(func()) {},
 	}
 }
 

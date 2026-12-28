@@ -264,7 +264,7 @@ func TestRegisterFlagsDeclaresDocumentedFlags(t *testing.T) {
 	fs.VisitAll(func(fl *flag.Flag) { declared[fl.Name] = true })
 
 	for _, name := range []string{
-		"host", "port", "protocol", "debug", "username", "password",
+		"host", "port", "protocol", "debug", "username", "password", "password-file", "ttl-warning", "max-request-bytes",
 		"tls", "tls-ca", "tls-cert", "tls-key", "tls-skip-verify",
 		"timeout", "read-only", "dry-run", "protect", "config",
 		"no-snapshot", "dual", "live", "version",

@@ -79,6 +79,26 @@ type Options struct {
 
 	// TimeoutSeconds for etcd operations; 0 defaults to 5s
 	TimeoutSeconds int
+
+	// MaxRequestBytes is the server's --max-request-bytes; 0 means etcd's
+	// default (DefaultMaxRequestBytes).
+	MaxRequestBytes int
+}
+
+// DefaultMaxRequestBytes is etcd's default --max-request-bytes.
+const DefaultMaxRequestBytes = 1536 * 1024
+
+// RequestLimit is the request size the server is taken to accept.
+func (o Options) RequestLimit() int {
+	if o.MaxRequestBytes > 0 {
+		return o.MaxRequestBytes
+	}
+	return DefaultMaxRequestBytes
+}
+
+// hostPort joins the endpoint, bracketing an IPv6 host however it was given.
+func (o Options) hostPort() string {
+	return net.JoinHostPort(strings.Trim(o.Host, "[]"), o.Port)
 }
 
 func (m *Model) ProtocolVersion() string { return m.backend.proto() }
@@ -166,8 +186,30 @@ func (m *Model) DirSummaryAt(dir string, rev int64) (DirSummary, error) {
 	return m.backend.dirSummary(dir, rev, dirSummarySample)
 }
 
-func (m *Model) SearchAt(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
-	return m.backend.search(dir, query, inValues, limit, rev)
+// SearchAt finds keys under dir as of rev (0 = now); mode says how query is
+// read. A query that does not compile is reported before anything is sent.
+func (m *Model) SearchAt(dir, query string, mode MatchMode, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
+	match, err := newMatcher(query, mode)
+	if err != nil {
+		return nil, false, err
+	}
+	return m.backend.search(dir, match, inValues, limit, rev)
+}
+
+// RecentAt returns the most recently modified keys anywhere under dir, newest
+// first, at most limit of them; the bool reports that there are more. Values
+// are not filled in.
+func (m *Model) RecentAt(dir string, limit int, rev int64) ([]*Node, bool, error) {
+	return m.backend.recent(dir, limit, rev)
+}
+
+// LeaseGone is the TTL LeaseTTLs reports for a lease that no longer exists.
+const LeaseGone = -1
+
+// LeaseTTLs returns the remaining seconds of each lease, LeaseGone for one that
+// has expired. A lease the user may not read is left out. One small request per lease: callers bound how many they ask.
+func (m *Model) LeaseTTLs(ids []int64) (map[int64]int64, error) {
+	return m.backend.leaseTTLs(ids)
 }
 
 // Revision reports the cluster's current store revision — the upper bound for
@@ -236,7 +278,7 @@ func (m *Model) CopyDir(srcDir, dstDir string) error { return m.backend.copyDir(
 // the full key path — and on the value too when inValues is set. It returns
 // at most limit nodes plus whether the result set was truncated at that cap.
 func (m *Model) Search(dir, query string, inValues bool, limit int) ([]*Node, bool, error) {
-	return m.backend.search(dir, query, inValues, limit, 0)
+	return m.SearchAt(dir, query, MatchSubstring, inValues, limit, 0)
 }
 
 // History returns the stored versions of a key, newest first, at most limit
@@ -308,7 +350,9 @@ type backend interface {
 	renameKey(oldKey, newKey string) error
 	copyKey(src, dst string) error
 	copyDir(srcDir, dstDir string) error
-	search(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error)
+	search(dir string, match matcher, inValues bool, limit int, rev int64) ([]*Node, bool, error)
+	recent(dir string, limit int, rev int64) ([]*Node, bool, error)
+	leaseTTLs(ids []int64) (map[int64]int64, error)
 	// dirSummary reads at most sample key names (see Model.DirSummaryAt).
 	dirSummary(dir string, rev int64, sample int) (DirSummary, error)
 	history(key string, limit int) ([]*Revision, bool, error)
@@ -511,6 +555,12 @@ func batchLen(n, maxOps int, size func(i int) int) int {
 
 func opSize(op clientv3.Op) int { return len(op.KeyBytes()) + len(op.ValueBytes()) + 16 }
 
+// IsTooLarge reports a write the server (or the client's send cap) refused for
+// its size.
+func IsTooLarge(err error) bool {
+	return isBatchTooBig(err) && !strings.Contains(err.Error(), "too many operations")
+}
+
 // isBatchTooBig reports a transaction refused for its size: too many ops
 // for the server's --max-txn-ops, or too many bytes for its
 // --max-request-bytes (or the client's send limit) — both configurable
@@ -614,7 +664,7 @@ func newV3Backend(opts Options) (*v3Backend, error) {
 	}
 
 	cfg := clientv3.Config{
-		Endpoints:   []string{fmt.Sprintf("%s://%s:%s", scheme, opts.Host, opts.Port)},
+		Endpoints:   []string{scheme + "://" + opts.hostPort()},
 		DialTimeout: timeout,
 		Logger:      zap.NewNop(),
 		TLS:         tlsCfg,
@@ -638,6 +688,11 @@ func newV3Backend(opts Options) (*v3Backend, error) {
 			MinConnectTimeout: timeout,
 		})},
 	}
+	if limit := opts.RequestLimit(); limit > DefaultMaxRequestBytes {
+		// The client has its own send cap (2 MiB); without this it would
+		// refuse what a server with a raised limit accepts.
+		cfg.MaxCallSendMsgSize = limit + 512*1024
+	}
 	if opts.Username != "" {
 		cfg.Username = opts.Username
 		cfg.Password = opts.Password
@@ -648,7 +703,7 @@ func newV3Backend(opts Options) (*v3Backend, error) {
 		return nil, err
 	}
 	return &v3Backend{cli: clientv3.NewKV(c), lessor: c, watcher: c, c: c, timeout: timeout,
-		tlsCfg: tlsCfg, addr: net.JoinHostPort(opts.Host, opts.Port)}, nil
+		tlsCfg: tlsCfg, addr: opts.hostPort()}, nil
 }
 
 func (b *v3Backend) proto() string { return "v3" }
@@ -1475,7 +1530,7 @@ func (b *v3Backend) importItems(items []kvPair, overwrite bool) (written, skippe
 	return written, skipped, nil
 }
 
-func (b *v3Backend) search(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
+func (b *v3Backend) search(dir string, match matcher, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
 	timeout := b.timeout * 10
 	if timeout < 30*time.Second {
 		timeout = 30 * time.Second
@@ -1495,15 +1550,13 @@ func (b *v3Backend) search(dir, query string, inValues bool, limit int, rev int6
 	}
 
 	clusterID := fmt.Sprintf("%d", resp.Header.GetClusterId())
-	q := strings.ToLower(query)
 	var out []*Node
 	for _, kv := range resp.Kvs {
 		key := string(kv.Key)
 		if strings.HasSuffix(key, "/"+dirMarker) {
 			continue
 		}
-		if !strings.Contains(strings.ToLower(key), q) &&
-			!(inValues && strings.Contains(strings.ToLower(string(kv.Value)), q)) {
+		if !match.key(key) && !(inValues && match.value(string(kv.Value))) {
 			continue
 		}
 		if len(out) >= limit {
@@ -1699,7 +1752,7 @@ func newV2Backend(opts Options) (*v2Backend, error) {
 	}
 
 	cfg := clientv2.Config{
-		Endpoints: []string{fmt.Sprintf("http://%s:%s", opts.Host, opts.Port)},
+		Endpoints: []string{"http://" + opts.hostPort()},
 	}
 	if opts.Username != "" {
 		cfg.Username = opts.Username
@@ -2136,7 +2189,7 @@ func v2collectKeys(nodes clientv2.Nodes, result map[string]string) {
 	}
 }
 
-func (b *v2Backend) search(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
+func (b *v2Backend) search(dir string, match matcher, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
 	if err := noRevisions(rev); err != nil {
 		return nil, false, err
 	}
@@ -2155,7 +2208,6 @@ func (b *v2Backend) search(dir, query string, inValues bool, limit int, rev int6
 		return nil, false, err
 	}
 
-	q := strings.ToLower(query)
 	var out []*Node
 	truncated := false
 	var walk func(nodes clientv2.Nodes) bool // false = stop, limit reached
@@ -2167,8 +2219,7 @@ func (b *v2Backend) search(dir, query string, inValues bool, limit int, rev int6
 				}
 				continue
 			}
-			if !strings.Contains(strings.ToLower(n.Key), q) &&
-				!(inValues && strings.Contains(strings.ToLower(n.Value), q)) {
+			if !match.key(n.Key) && !(inValues && match.value(n.Value)) {
 				continue
 			}
 			if len(out) >= limit {

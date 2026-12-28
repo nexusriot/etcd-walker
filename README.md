@@ -16,7 +16,7 @@ or v3 (gRPC), with authentication and TLS.
 - Conflict-safe saves (compare-and-swap) with a diff when someone else got there first
 - Live refresh (`Ctrl+L`) and two panes (`Ctrl+B`) with copy/move between them
 - Revision history (`Ctrl+V`) and time travel to any past revision (`Ctrl+G`, v3)
-- TTLs, recursive find, JSON import/export, clipboard (OSC52 over SSH)
+- TTLs with expiry warnings, recursive find (substring, glob, regex), recently modified keys (`Ctrl+K`), JSON import/export, clipboard (OSC52 over SSH)
 - Read-only, protected prefixes, dry-run with an `etcdctl` journal, undo snapshots for directory deletes
 
 ### Install
@@ -44,7 +44,9 @@ make all
 etcd-walker -host 127.0.0.1 -port 2379
 ```
 
-Or put the connection in `/etc/etcd-walker/config.json` (optional; any field
+A shell set up for `etcdctl` (`ETCDCTL_ENDPOINTS`, …) needs no flags. Or put the
+connection in `~/.config/etcd-walker/config.json` or
+`/etc/etcd-walker/config.json` (optional; any field
 may be omitted, flags override it):
 
 ```json

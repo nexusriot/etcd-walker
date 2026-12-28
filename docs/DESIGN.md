@@ -1228,6 +1228,7 @@ id, limitations an `L-` id; the roadmap references them.
 | B-39 | `controller.go` conflict *recreate* | *(VPS round 3)* *Recreate* for a key deleted while it was being edited wrote unconditionally: if someone recreated the key while the dialog was open, their value was lost. It is now create-only and, when the key is taken, returns to the conflict dialog against their revision. | 2026-12-19 |
 | B-40 | `controller.go` `create`/`rename`/`duplicate`, `panes.go` `crossTransfer`; `model.go` `copyKey`/`renameKey` | *(VPS round 3)* The UI checked that a target was free with a read, then wrote it unconditionally, so a key created there in between was overwritten. Key create, copy, rename and F5/F6 now write create-only (`Model.Create`; v3 `Txn` on `targetFree`, v2 `prevExist=false`) and report a taken target as `*ExistsError` — one request fewer each (§5.7). Directory copy and rename span several requests and still read first. | 2026-12-19 |
 | B-41 | `controller.go` `Policy.protectsTree`, `panes.go` | *(deep review)* Protected prefixes were checked against a directory operation's own path only, so deleting, renaming or moving `/` or any parent of `/registry` rewrote the protected tree without the confirmation (§13). | 2026-12-19 |
+| B-42 | `controller.go` `navigateTo` | *(tier 1 work)* Choosing a result of a path-only find on v3 drew the details from the search's keys-only entry: the key showed as empty (size 0), and `Ctrl+Y` copied an empty string. Pickers now go through `visit` without a known node, so the key is read on arrival. | 2026-12-28 |
 
 **B-1 fix** — `setTTL` now delegates the cleanup to `revokeIfOrphaned`, which
 resolves the superseded lease with `TimeToLive(..., WithAttachedKeys())` and
@@ -1684,3 +1685,43 @@ CI runs it as the `e2e` job. Scenario groups:
 
 B-19..B-26 were found this way or by the gap review that wrote the `g-*`
 scenarios; none was reachable from a unit test that calls handlers directly.
+
+## 16. Tier 1 of SUGGESTIONS.md
+
+**Startup** (`cmd/etcd-walker/env.go`, `config.Discover`). `applyEnv` overlays
+the environment on the loaded config, so `resolve` keeps its two inputs (config,
+flags) and the precedence is flag, environment, file. Three rules are there to
+avoid mixing sources that do not belong together: an endpoint is one unit (host,
+port and scheme), config files are never merged, and a password stays with its
+user. A config named by `$ETCD_WALKER_CONFIG` must exist, for the reason in B-36.
+`resolvePassword` runs after `resolve` and prompts only when nothing at all gave
+a password.
+
+**Expiry marks** (`leases.go`). The mark itself comes with the listing. The
+remaining time does not, and a keep-alive renews a lease without any watch
+event, so leases are asked for in the background and again only when the answer
+can matter: when a lease could have entered the warning window, and every 10 s
+while it is inside. Answers are cached by lease across re-listings, so a busy
+directory in live mode does not ask again on each refresh. A lease that has
+counted down locally is still only "expiring"; "expired" is the server's word.
+Everything runs on the UI goroutine except the request itself, and `leaseGen`
+drops answers to a listing that has been replaced.
+
+**Find modes** (`match.go`). A query is compiled to a `matcher` before anything
+is sent, so a bad pattern costs no request. Paths and values have separate
+predicates because `/` is a separator only in the former.
+
+**Recently modified** (`recent.go`). v3 sorts on the server with a limit.
+Directory markers are filtered here, so the page is enlarged when they, and not
+the end of the data, are why it came up short.
+
+**Size guard** (`value.go`). The check sits in the journalling decorator, so
+every write route and dry-run share it, and an import is checked whole before
+its first write. It counts key and value only: it never refuses what the server
+would take, and a write just under the limit that the server still refuses gets
+a readable error (`explainSize`). With a raised limit the client's own 2 MiB
+send cap is raised too.
+
+**JSON** (`value.go`). The warning appears only when the value was a JSON object
+or array before, or was empty: a file that merely starts with `[` is not JSON.
+Reformatting changes white space only, never numbers, key order or duplicates.
